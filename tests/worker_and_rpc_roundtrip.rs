@@ -19,7 +19,8 @@ use oms_tool_gpu::{
     GPU_COMPUTE_HANDLE, GPU_KERNEL_HANDLE, GPU_KERNEL_TOOL_ID, GPU_TOOL_ID, GPU_WORKER_HANDLE,
     GpuError, GpuKernelTool, GpuTool, GpuToolConfig, MODULE_ID, MODULE_VERSION, ReduceOp,
     ResidentBufferStore, SafeCpuComputeBackend, SimilarityOp, WorkerRequestFrame,
-    WorkerResponseFrame, build_rpc_server, build_worker_confinement_policy, worker_stdio_config,
+    WorkerResponseFrame, build_rpc_server, build_worker_confinement_policy,
+    serve_tool_io_with_backends, worker_stdio_config,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -701,4 +702,839 @@ async fn confined_worker_tears_down_desynchronized_worker_and_enforces_step_budg
         assert!(outcome.is_err());
         os_worker.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn large_matmul_and_kernel_outputs_spill_to_resident_handles_and_paginate_over_stdio_rpc() {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_oms-tool-gpu"))
+        .args(["--connection-epoch", "1"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms/test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("stdio large output test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    let session = SessionId::new(71);
+    let gpu_grants = spawn_grant(&[GPU_COMPUTE_HANDLE]);
+    let kernel_grants = spawn_grant(&[GPU_KERNEL_HANDLE]);
+
+    // Valid 512x512 outer product (512x1 * 1x512 = 262,144 f32 values; ~2+ MiB if serialized
+    // inline, exceeding the 1 MiB default OMS wire frame). Must succeed cleanly over actual stdio
+    // RPC by spilling to the session-fenced resident handle and returning a bounded preview.
+    let lhs: Vec<f32> = (1..=512_u16).map(f32::from).collect();
+    let rhs: Vec<f32> = (1..=512_u16).map(|idx| f32::from(idx) * 0.5).collect();
+    let matmul = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "matmul",
+                "rows": 512,
+                "inner": 1,
+                "cols": 512,
+                "a": lhs,
+                "b": rhs,
+                "store_as": "mat_512"
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(matmul.details_json["values_omitted"], true);
+    assert_eq!(matmul.details_json["total_elements"], 262_144);
+    assert!(matmul.details_json.get("values").is_none());
+    let stored = &matmul.details_json["stored_buffer"];
+    let mat_id = stored["buffer_id"].as_str().unwrap().to_owned();
+    assert_eq!(stored["label"], "mat_512");
+    assert_eq!(stored["elements"], 262_144);
+    assert_eq!(stored["byte_size"], 262_144 * 4);
+    let preview = matmul.details_json["result"]["preview"].as_array().unwrap();
+    assert_eq!(preview.len(), 256);
+    assert!((preview[0].as_f64().unwrap() - 0.5).abs() < 1e-5);
+    assert!((preview[1].as_f64().unwrap() - 1.0).abs() < 1e-5);
+
+    // Bare `resident_read` on the 262,144-element buffer must also fit inside the 1 MiB wire
+    // frame and return a bounded first page with `truncated: true` and `next_offset`.
+    let first_page = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({"op": "resident_read", "buffer_id": mat_id}),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first_page.details_json["truncated"], true);
+    assert_eq!(first_page.details_json["offset"], 0);
+    assert_eq!(first_page.details_json["total_elements"], 262_144);
+    let returned = first_page.details_json["returned_elements"]
+        .as_u64()
+        .unwrap();
+    assert!(returned > 0 && returned < 262_144);
+    assert_eq!(first_page.details_json["next_offset"], returned);
+    let page_vals = first_page.details_json["values"].as_array().unwrap();
+    assert!((page_vals[0].as_f64().unwrap() - 0.5).abs() < 1e-5);
+
+    // Explicit paginated tail read recovers exact final entries (`512 * (512 * 0.5) = 131072.0`).
+    let tail_page = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "resident_read",
+                "buffer_id": mat_id,
+                "offset": 262_000,
+                "limit": 144
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(tail_page.details_json["truncated"], false);
+    assert_eq!(tail_page.details_json["returned_elements"], 144);
+    assert!(tail_page.details_json["next_offset"].is_null());
+    let tail_vals = tail_page.details_json["values"].as_array().unwrap();
+    assert!((tail_vals[143].as_f64().unwrap() - 131_072.0).abs() < 1e-2);
+
+    // Explicit oversized `limit` that would blow the wire frame is rejected fail-closed.
+    let too_big_read = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "resident_read",
+                "buffer_id": mat_id,
+                "offset": 0,
+                "limit": 262_144
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(too_big_read, SdkError::InvalidArgument(_)));
+
+    // `gpu_kernel` over the 262,144-element resident buffer also spills cleanly over stdio RPC.
+    let kernel_big = client
+        .invoke_tool(make_invocation(
+            GPU_KERNEL_TOOL_ID,
+            session,
+            json!({
+                "expression": "x + 1",
+                "a_buffer": mat_id,
+                "store_as": "mat_512_plus_1"
+            }),
+            kernel_grants,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(kernel_big.details_json["values_omitted"], true);
+    assert_eq!(kernel_big.details_json["total_elements"], 262_144);
+    assert!(kernel_big.details_json.get("values").is_none());
+    let shifted_id = kernel_big.details_json["stored_buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shifted_preview = kernel_big.details_json["result"]["preview"]
+        .as_array()
+        .unwrap();
+    assert!((shifted_preview[0].as_f64().unwrap() - 1.5).abs() < 1e-5);
+
+    // Verify shifted tail entry (`131072.0 + 1.0 = 131073.0`) via paginated `resident_read`.
+    let shifted_tail = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "resident_read",
+                "buffer_id": shifted_id,
+                "offset": 262_143,
+                "limit": 1
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    let last_val = shifted_tail.details_json["values"][0].as_f64().unwrap();
+    assert!((last_val - 131_073.0).abs() < 1e-2);
+
+    // 512x512 `matmul` WITHOUT `store_as` also auto-spills to an `output_buffer` handle cleanly.
+    let auto_spill = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "matmul",
+                "rows": 512,
+                "inner": 1,
+                "cols": 512,
+                "a": vec![1.0_f32; 512],
+                "b": vec![2.0_f32; 512]
+            }),
+            gpu_grants,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(auto_spill.details_json["values_omitted"], true);
+    assert_eq!(
+        auto_spill.details_json["output_buffer"]["elements"],
+        262_144
+    );
+
+    drop(client);
+    drop(child.kill().await);
+    drop(child.wait().await);
+}
+
+#[tokio::test]
+async fn unframable_response_and_insufficient_spill_quota_never_commit_store_as_over_stdio_rpc() {
+    // 1) Tight `--max-response-bytes 4096`: an 8-stage pipeline whose `plan` metadata alone
+    // exceeds 4,096 bytes MUST fail framing validation BEFORE committing `store_as`.
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_oms-tool-gpu"))
+        .args(["--connection-epoch", "1", "--max-response-bytes", "4096"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms/test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::initial(),
+        host_info.clone(),
+        Arc::new(DenyAllHostCapProxy::new("stdio rollback test")),
+        limits.clone(),
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    let session = SessionId::new(72);
+    // 8 stages, each ~300 bytes of canonical source -> `plan` appears in both summary and details
+    // (> 4,800 bytes > 4,096 byte response cap).
+    let long_expr = format!("x{}", "+1".repeat(120));
+    let stages: Vec<Value> = (0..8)
+        .map(|idx| json!({"expression": long_expr, "label": format!("stage_{idx}")}))
+        .collect();
+    let err = client
+        .invoke_tool(make_invocation(
+            GPU_KERNEL_TOOL_ID,
+            session,
+            json!({
+                "pipeline": stages,
+                "a": [1.0, 2.0],
+                "store_as": "must_never_commit"
+            }),
+            spawn_grant(&[GPU_KERNEL_HANDLE]),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::InvalidArgument(_)));
+
+    // Resident store MUST have 0 committed buffers and 0 bytes (atomic rollback!).
+    let list_after = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({"op": "resident_list"}),
+            spawn_grant(&[GPU_COMPUTE_HANDLE]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_after.details_json["count"], 0);
+    assert_eq!(list_after.details_json["session_bytes"], 0);
+
+    drop(client);
+    drop(child.kill().await);
+    drop(child.wait().await);
+
+    // 2) Tight `--max-resident-bytes 65536`: a 512x512 `matmul` (requires 1 MiB spill buffer)
+    // fails closed BEFORE compute and leaves 0 committed buffers.
+    let mut child2 = tokio::process::Command::new(env!("CARGO_BIN_EXE_oms-tool-gpu"))
+        .args(["--connection-epoch", "1", "--max-resident-bytes", "65536"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let client2 = RpcToolClient::from_child(
+        &mut child2,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("stdio quota precheck test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    let precheck_err = client2
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "matmul",
+                "rows": 512,
+                "inner": 1,
+                "cols": 512,
+                "a": vec![1.0_f32; 512],
+                "b": vec![1.0_f32; 512],
+                "store_as": "too_big_for_quota"
+            }),
+            spawn_grant(&[GPU_COMPUTE_HANDLE]),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(precheck_err, SdkError::InvalidArgument(_)));
+
+    let list_after2 = client2
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({"op": "resident_list"}),
+            spawn_grant(&[GPU_COMPUTE_HANDLE]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_after2.details_json["count"], 0);
+    assert_eq!(list_after2.details_json["session_bytes"], 0);
+
+    drop(client2);
+    drop(child2.kill().await);
+    drop(child2.wait().await);
+}
+
+fn parse_mock_worker_pid(device_name: &str) -> u32 {
+    device_name
+        .strip_prefix("mock-gpu-worker-pid-")
+        .unwrap_or_else(|| panic!("unexpected mock worker device_name `{device_name}`"))
+        .parse::<u32>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn real_confined_worker_timeout_and_midflight_rpc_cancel_reap_child_and_recover_cleanly() {
+    // 1) Portable cancellation-safety test for DuplexWorkerTransport: dropping an in-flight
+    // round-trip future MUST close the transport immediately so a late stale reply can never
+    // desynchronize a subsequent call.
+    let (host_to_worker, worker_stdin) = tokio::io::duplex(8 * 1024);
+    let (mut worker_stdout, host_from_worker) = tokio::io::duplex(8 * 1024);
+    let late_writer = tokio::spawn(async move {
+        let mut reader = BufReader::new(worker_stdin);
+        let mut line = String::new();
+        drop(reader.read_line(&mut line).await);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stale = WorkerResponseFrame::Result {
+            request_id: 1,
+            device_name: "stale-worker".to_owned(),
+            values: vec![999.0],
+            complex_values: None,
+            stats: None,
+            steps_executed: 1,
+        };
+        let mut bytes = serde_json::to_vec(&stale).unwrap();
+        bytes.push(b'\n');
+        drop(worker_stdout.write_all(&bytes).await);
+        drop(worker_stdout.flush().await);
+    });
+
+    let duplex_worker = Arc::new(ConfinedComputeWorker::with_transport(Arc::new(
+        DuplexWorkerTransport::new(host_from_worker, host_to_worker),
+    )));
+    let limits = ComputeLimits::default();
+    let dropped_call = tokio::time::timeout(
+        Duration::from_millis(25),
+        duplex_worker.execute_op(
+            ComputeOpRequest::Reduce {
+                op: ReduceOp::Sum,
+                input: vec![1.0, 2.0],
+            },
+            &limits,
+            &CancelSignal::never(),
+        ),
+    )
+    .await;
+    assert!(dropped_call.is_err());
+    assert_eq!(
+        duplex_worker.device_info(&limits, 0, 0, true).state,
+        BackendState::Cold
+    );
+    drop(tokio::time::timeout(Duration::from_secs(2), late_writer).await);
+
+    // Subsequent request sees TransportClosed instead of reading the stale reply (`999.0`).
+    let follow_err = duplex_worker
+        .execute_op(
+            ComputeOpRequest::Reduce {
+                op: ReduceOp::Sum,
+                input: vec![3.0, 4.0],
+            },
+            &limits,
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(follow_err, GpuError::TransportClosed(_)));
+
+    // 2) Live OS-confined worker subprocess tests (`oms_mock_gpu_worker`):
+    //    - Timeout via `GpuTool` and `GpuKernelTool` kills and reaps the stalled child tree
+    //      before returning `TimedOut`, and the very next call spawns a clean fresh worker PID
+    //      with zero stale-response desynchronization.
+    //    - Mid-flight RPC `Cancel` over `RpcToolServer`/`RpcToolClient` drops `tool.execute`,
+    //      synchronously kills & reaps the stalled child tree, and a follow-up RPC call succeeds
+    //      cleanly on a brand-new worker PID.
+    if oms_confinement::probe_confinement_support().is_err() {
+        return;
+    }
+
+    let mock_bin = PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_gpu_worker"));
+    let worker_cfg = ConfinedWorkerConfig::new(&mock_bin, "oms/tool-gpu-timeout-cancel-test")
+        .with_args([
+            "--delay-ms".to_owned(),
+            "1500".to_owned(),
+            "--delay-when-len".to_owned(),
+            "3".to_owned(),
+        ]);
+    let worker = Arc::new(ConfinedComputeWorker::from_config(worker_cfg));
+    let worker_port: Arc<dyn ComputeBackendPort> =
+        Arc::clone(&worker) as Arc<dyn ComputeBackendPort>;
+
+    let config = GpuToolConfig::new();
+    let store = Arc::new(ResidentBufferStore::new());
+    let gpu = GpuTool::with_backends(
+        config.clone(),
+        Arc::new(SafeCpuComputeBackend::new()),
+        Some(Arc::clone(&worker_port)),
+        Arc::clone(&store),
+    );
+    let kernel = GpuKernelTool::with_backends(
+        config.clone(),
+        Arc::new(SafeCpuComputeBackend::new()),
+        Some(Arc::clone(&worker_port)),
+        Arc::clone(&store),
+    );
+
+    let session = SessionId::new(80);
+    let gpu_grants = spawn_grant(&[GPU_COMPUTE_HANDLE, GPU_WORKER_HANDLE]);
+    let kernel_grants = spawn_grant(&[GPU_KERNEL_HANDLE, GPU_WORKER_HANDLE]);
+
+    // Warm confined worker and record initial OS PID.
+    let warm = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session,
+                json!({"op": "warm", "device": "worker"}),
+                gpu_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let pid_1 = parse_mock_worker_pid(
+        warm.details_json["device_info"]["device_name"]
+            .as_str()
+            .unwrap(),
+    );
+
+    // Timeout on `gpu` (`len == 3` sleeps 1500ms, timeout_ms == 120ms): inner timeout fires first,
+    // kills & reaps `pid_1` cleanly before returning `TimedOut`.
+    let gpu_timeout = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session,
+                json!({
+                    "op": "add",
+                    "a": [1.0, 2.0, 3.0],
+                    "b": [4.0, 5.0, 6.0],
+                    "device": "worker",
+                    "timeout_ms": 120
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(gpu_timeout, SdkError::TimedOut(_)));
+    assert!(!oms_confinement::process_is_running(pid_1));
+    assert_eq!(
+        worker.device_info(&limits, 0, 0, true).state,
+        BackendState::Cold
+    );
+
+    // Next call spawns a fresh worker (`pid_2 != pid_1`) and returns exact results with zero stale
+    // response from the timed-out request.
+    let clean_after_gpu_timeout = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session,
+                json!({
+                    "op": "add",
+                    "a": [1.0, 2.0],
+                    "b": [3.0, 4.0],
+                    "device": "worker"
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let pid_2 = parse_mock_worker_pid(
+        clean_after_gpu_timeout.details_json["device"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_ne!(pid_2, pid_1);
+    assert_eq!(
+        clean_after_gpu_timeout.details_json["values"],
+        json!([4.0, 6.0])
+    );
+
+    // Timeout on `gpu_kernel` (`len == 3`, `timeout_ms == 120ms`) kills & reaps `pid_2`, and the
+    // follow-up kernel call succeeds cleanly on `pid_3 != pid_2`.
+    let kernel_timeout = kernel
+        .execute(
+            make_invocation(
+                GPU_KERNEL_TOOL_ID,
+                session,
+                json!({
+                    "expression": "x + 1",
+                    "a": [1.0, 2.0, 3.0],
+                    "device": "worker",
+                    "timeout_ms": 120
+                }),
+                kernel_grants.clone(),
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(kernel_timeout, SdkError::TimedOut(_)));
+    assert!(!oms_confinement::process_is_running(pid_2));
+
+    let clean_after_kernel_timeout = kernel
+        .execute(
+            make_invocation(
+                GPU_KERNEL_TOOL_ID,
+                session,
+                json!({
+                    "expression": "x * 2",
+                    "a": [5.0, 6.0],
+                    "device": "worker"
+                }),
+                kernel_grants,
+            ),
+            make_ctx(),
+        )
+        .await
+        .unwrap();
+    let pid_3 = parse_mock_worker_pid(
+        clean_after_kernel_timeout.details_json["device"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_ne!(pid_3, pid_2);
+    assert_eq!(
+        clean_after_kernel_timeout.details_json["values"],
+        json!([10.0, 12.0])
+    );
+
+    // Mid-flight RPC cancellation over actual `RpcToolServer` / `RpcToolClient`:
+    // cancelling an in-flight worker invocation drops `tool.execute`, triggers cancellation-safe
+    // `InFlightProcessGuard` kill+reap of `pid_3`, and the next RPC request succeeds cleanly on a
+    // brand-new worker PID (`pid_4 != pid_3`).
+    let (client_to_server, server_rx) = tokio::io::duplex(256 * 1024);
+    let (server_tx, server_to_client) = tokio::io::duplex(256 * 1024);
+    let rpc_store = Arc::new(ResidentBufferStore::new());
+    let server_worker = Arc::clone(&worker_port);
+    let server_task = tokio::spawn(async move {
+        drop(
+            serve_tool_io_with_backends(
+                config,
+                Arc::new(SafeCpuComputeBackend::new()),
+                Some(server_worker),
+                rpc_store,
+                server_rx,
+                server_tx,
+                ConnectionEpoch::initial(),
+            )
+            .await,
+        );
+    });
+
+    let wire_limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms/test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &wire_limits,
+    );
+    let client = RpcToolClient::connect(
+        server_to_client,
+        client_to_server,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("midflight rpc cancel test")),
+        wire_limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    // Launch slow request (`len == 3`, sleeps 1500ms) over RPC and cancel it while genuinely in
+    // flight inside the confined worker process (`pid_3`).
+    let stream = client
+        .invoke_tool_streaming(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "add",
+                "a": [1.0, 2.0, 3.0],
+                "b": [9.0, 9.0, 9.0],
+                "device": "worker",
+                "timeout_ms": 5000
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    stream.cancel("host cancelled mid-flight").await.unwrap();
+    let cancel_res = stream.wait_output().await.unwrap_err();
+    assert!(matches!(cancel_res, SdkError::Cancelled(_)));
+
+    // Follow-up clean RPC request must await complete reaping of `pid_3`, spawn a fresh worker
+    // `pid_4 != pid_3`, and return exact values with zero stale frame leakage.
+    let clean_after_cancel = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "add",
+                "a": [10.0, 20.0],
+                "b": [1.0, 2.0],
+                "device": "worker"
+            }),
+            gpu_grants,
+        ))
+        .await
+        .unwrap();
+    let pid_4 = parse_mock_worker_pid(clean_after_cancel.details_json["device"].as_str().unwrap());
+    assert_ne!(pid_4, pid_3);
+    assert!(!oms_confinement::process_is_running(pid_3));
+    assert_eq!(
+        clean_after_cancel.details_json["values"],
+        json!([11.0, 22.0])
+    );
+
+    drop(client);
+    drop(tokio::time::timeout(Duration::from_secs(5), server_task).await);
+    worker.shutdown().await;
+    assert!(!oms_confinement::process_is_running(pid_4));
+}
+
+#[tokio::test]
+async fn rpc_disconnect_releases_session_resident_buffers_and_restores_global_quota() {
+    let tight_quota = ComputeLimits {
+        max_resident_bytes_per_session: 32,
+        max_total_resident_bytes: 32, // 8 f32 elements across all sessions combined
+        ..ComputeLimits::default()
+    };
+    let config = GpuToolConfig::new().with_limits(tight_quota);
+    let shared_store = Arc::new(ResidentBufferStore::new());
+    let shared_cpu = Arc::new(SafeCpuComputeBackend::new());
+
+    let wire_limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms/test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &wire_limits,
+    );
+
+    // Spawn two independent RPC connections sharing one `ResidentBufferStore`.
+    let (c1_to_s1, s1_rx) = tokio::io::duplex(64 * 1024);
+    let (s1_tx, s1_to_c1) = tokio::io::duplex(64 * 1024);
+    let server1_task = tokio::spawn({
+        let cfg = config.clone();
+        let cpu = Arc::clone(&shared_cpu);
+        let store = Arc::clone(&shared_store);
+        async move {
+            drop(
+                serve_tool_io_with_backends(
+                    cfg,
+                    cpu,
+                    None,
+                    store,
+                    s1_rx,
+                    s1_tx,
+                    ConnectionEpoch::initial(),
+                )
+                .await,
+            );
+        }
+    });
+
+    let (c2_to_s2, s2_rx) = tokio::io::duplex(64 * 1024);
+    let (s2_tx, s2_to_c2) = tokio::io::duplex(64 * 1024);
+    let server2_task = tokio::spawn({
+        let cfg = config;
+        let cpu = Arc::clone(&shared_cpu);
+        let store = Arc::clone(&shared_store);
+        async move {
+            drop(
+                serve_tool_io_with_backends(
+                    cfg,
+                    cpu,
+                    None,
+                    store,
+                    s2_rx,
+                    s2_tx,
+                    ConnectionEpoch::initial(),
+                )
+                .await,
+            );
+        }
+    });
+
+    let client1 = RpcToolClient::connect(
+        s1_to_c1,
+        c1_to_s1,
+        ConnectionEpoch::initial(),
+        host_info.clone(),
+        Arc::new(DenyAllHostCapProxy::new("disconnect test 1")),
+        wire_limits.clone(),
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    let client2 = RpcToolClient::connect(
+        s2_to_c2,
+        c2_to_s2,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("disconnect test 2")),
+        wire_limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    let session_1 = SessionId::new(901);
+    let session_2 = SessionId::new(902);
+    let grants = spawn_grant(&[GPU_COMPUTE_HANDLE]);
+
+    // Session 1 allocates 24 bytes (6 f32s) on Connection 1.
+    let alloc1 = client1
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session_1,
+            json!({"op": "resident_alloc", "a": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "label": "s1"}),
+            grants.clone(),
+        ))
+        .await
+        .unwrap();
+    let buf1_id = alloc1.details_json["buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(shared_store.global_stats(), (24, 1));
+
+    // Session 2 allocates the remaining 8 bytes (2 f32s) on Connection 2 -> global quota full (32).
+    let alloc2 = client2
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session_2,
+            json!({"op": "resident_alloc", "a": [10.0, 20.0], "label": "s2"}),
+            grants.clone(),
+        ))
+        .await
+        .unwrap();
+    let buf2_id = alloc2.details_json["buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(shared_store.global_stats(), (32, 2));
+
+    // Session 2 cannot allocate more while Connection 1 holds Session 1's 24 bytes.
+    let exhausted = client2
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session_2,
+            json!({"op": "resident_alloc", "a": [1.0, 2.0, 3.0, 4.0]}),
+            grants.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(exhausted, SdkError::InvalidArgument(_)));
+
+    // Disconnect Connection 1 -> MUST release Session 1's handle & 24 bytes without touching
+    // Session 2's buffer!
+    drop(client1);
+    tokio::time::timeout(Duration::from_secs(5), server1_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(shared_store.global_stats(), (8, 1));
+    assert!(matches!(
+        shared_store.read(session_1, &buf1_id),
+        Err(GpuError::NotFound(_))
+    ));
+    assert!(shared_store.read(session_2, &buf2_id).is_ok());
+
+    // Session 2 can immediately claim the reclaimed global quota on Connection 2.
+    let reclaimed = client2
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session_2,
+            json!({"op": "resident_alloc", "a": [1.0, 2.0, 3.0, 4.0], "label": "reclaimed"}),
+            grants,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.details_json["buffer"]["byte_size"], 16);
+    assert_eq!(shared_store.global_stats(), (24, 2));
+
+    // Disconnect Connection 2 -> ALL handles and bytes drop to (0, 0).
+    drop(client2);
+    tokio::time::timeout(Duration::from_secs(5), server2_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared_store.global_stats(), (0, 0));
 }

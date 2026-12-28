@@ -24,22 +24,23 @@ use crate::{
     error::GpuError,
     expression::CompiledExpression,
     input::{
-        build_sanitized_tool_output, expect_strict_object, extract_bounded_f32_vector,
-        extract_device_preference, extract_optional_bool, extract_optional_str,
-        extract_optional_u32, extract_optional_u32_triplet, extract_optional_u64,
-        preview_values_json,
+        expect_strict_object, extract_bounded_f32_vector, extract_device_preference,
+        extract_optional_bool, extract_optional_str, extract_optional_u32,
+        extract_optional_u32_triplet, extract_optional_u64,
     },
     limits::ComputeLimits,
+    output::{build_validated_tool_output, finalize_kernel_response, will_exceed_inline_budget},
     policy::{
         GpuToolConfig, authorize_gpu_kernel_invocation, gpu_kernel_required_capabilities,
         has_worker_capability,
     },
-    resident::ResidentBufferStore,
-    types::{
-        DevicePreference, GPU_KERNEL_TOOL_ID, KernelExecutionPlan, KernelStageSpec,
-        ResidentBufferInfo,
-    },
+    resident::{ConnectionSessionScope, ResidentBufferStore},
+    types::{DevicePreference, GPU_KERNEL_TOOL_ID, KernelExecutionPlan, KernelStageSpec},
 };
+
+/// Teardown headroom added to the outer safety-net timeout when a backend manages its own inner
+/// deadline and process-tree cleanup.
+const BACKEND_TEARDOWN_HEADROOM_MS: u64 = 2_000;
 
 const KERNEL_ALLOWED_KEYS: &[&str] = &[
     "expression",
@@ -64,6 +65,7 @@ pub struct GpuKernelTool {
     cpu_backend: Arc<SafeCpuComputeBackend>,
     worker_backend: Option<Arc<dyn ComputeBackendPort>>,
     resident_store: Arc<ResidentBufferStore>,
+    connection_scope: Option<Arc<ConnectionSessionScope>>,
 }
 
 impl std::fmt::Debug for GpuKernelTool {
@@ -100,12 +102,29 @@ impl GpuKernelTool {
             cpu_backend,
             worker_backend,
             resident_store,
+            connection_scope: None,
         }
+    }
+
+    pub(crate) fn with_connection_scope(mut self, scope: Arc<ConnectionSessionScope>) -> Self {
+        self.connection_scope = Some(scope);
+        self
     }
 
     /// Borrow the tool's [`GpuToolConfig`].
     pub fn config(&self) -> &GpuToolConfig {
         &self.config
+    }
+
+    /// Borrow the shared session-fenced [`ResidentBufferStore`].
+    pub fn resident_store(&self) -> &Arc<ResidentBufferStore> {
+        &self.resident_store
+    }
+
+    /// Authoritatively revoke `session_id`: immediately release and zeroize all resident buffers
+    /// owned by `session_id` and deny every future invocation from that session fail-closed.
+    pub fn revoke_session(&self, session_id: SessionId) -> usize {
+        self.resident_store.revoke_session(session_id)
     }
 
     fn select_backend(
@@ -395,6 +414,13 @@ impl Tool for GpuKernelTool {
         let timeout_ms = limits.resolve_timeout_ms(extract_optional_u64(obj, "timeout_ms")?)?;
         let stages = extract_stages(obj, limits)?;
         let caller = invocation.session_id;
+        let _superseded = self
+            .resident_store
+            .enforce_session_active(caller, invocation.binding.as_ref())?;
+        if let Some(ref scope) = self.connection_scope {
+            scope.track(caller);
+        }
+
         let lhs = self
             .resolve_vector(obj, "a", "a_buffer", caller, limits)?
             .ok_or_else(|| {
@@ -444,7 +470,19 @@ impl Tool for GpuKernelTool {
                 "validate_only": true,
                 "plan": plan,
             });
-            return Ok(build_sanitized_tool_output(&summary, summary.clone()));
+            return Ok(build_validated_tool_output(
+                &summary,
+                summary.clone(),
+                limits,
+            )?);
+        }
+
+        // Budget serialized response and required resident storage BEFORE dispatching kernel.
+        if store_as.is_some() || will_exceed_inline_budget(lhs.len(), false, limits) {
+            let label = store_as.as_deref().or(Some("overflow:gpu_kernel"));
+            let _bytes =
+                self.resident_store
+                    .check_alloc_capacity(caller, lhs.len(), label, limits)?;
         }
 
         let worker_authorized = has_worker_capability(&invocation.granted_capabilities);
@@ -458,45 +496,35 @@ impl Tool for GpuKernelTool {
 
         let mut scoped_limits = limits.clone();
         scoped_limits.timeout_ms = timeout_ms;
+        let outer_ms = if backend.manages_internal_deadline() {
+            timeout_ms.saturating_add(BACKEND_TEARDOWN_HEADROOM_MS)
+        } else {
+            timeout_ms
+        };
         let started = Instant::now();
-        let output = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
+        let output = if let Ok(res) = tokio::time::timeout(
+            Duration::from_millis(outer_ms),
             backend.execute_kernel(request, &scoped_limits, &ctx.cancel),
         )
         .await
-        .map_err(|_| GpuError::TimedOut(format!("gpu_kernel timed out after {timeout_ms} ms")))??;
+        {
+            res?
+        } else {
+            backend.cleanup_after_interrupt().await;
+            return Err(
+                GpuError::TimedOut(format!("gpu_kernel timed out after {timeout_ms} ms")).into(),
+            );
+        };
         let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-        let stored_buffer: Option<ResidentBufferInfo> = match store_as.as_deref() {
-            Some(label) => Some(self.resident_store.alloc(
-                caller,
-                output.values.clone(),
-                Some(label),
-                limits,
-            )?),
-            None => None,
-        };
-
-        let clean_device = sanitize_terminal_text(&output.device_name);
-        let preview = preview_values_json(&output.values, limits.max_output_preview_elements);
-        let summary = json!({
-            "device": clean_device,
-            "backend": output.backend,
-            "result": preview,
-            "plan": plan,
-            "stored_buffer": stored_buffer,
-            "steps_executed": output.steps_executed,
-            "elapsed_micros": elapsed_micros,
-        });
-        let details = json!({
-            "device": clean_device,
-            "backend": output.backend,
-            "values": output.values,
-            "plan": plan,
-            "stored_buffer": stored_buffer,
-            "steps_executed": output.steps_executed,
-            "elapsed_micros": elapsed_micros,
-        });
-        Ok(build_sanitized_tool_output(&summary, details))
+        Ok(finalize_kernel_response(
+            output,
+            &plan,
+            elapsed_micros,
+            caller,
+            store_as.as_deref(),
+            &self.resident_store,
+            limits,
+        )?)
     }
 }

@@ -1,6 +1,9 @@
 //! Wire frames, bounded NDJSON framing, and fail-closed request/response validation for
 //! [`super::ConfinedComputeWorker`].
 
+use std::time::Instant;
+
+use oms_sdk::CancelSignal;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
@@ -8,9 +11,33 @@ use crate::{
     backend::{ComputeOpRequest, KernelOpRequest},
     error::GpuError,
     expression::CompiledExpression,
-    limits::{ComputeLimits, assert_all_finite},
+    limits::{ComputeLimits, assert_all_finite_with_check},
     types::{BinaryOp, ComplexF32, ConvPadding, VectorStats},
 };
+
+/// Check cooperative cancellation and deadline every `VALIDATION_CANCEL_STRIDE` elements during
+/// worker request/response validation loops.
+pub(super) const VALIDATION_CANCEL_STRIDE: usize = 4_096;
+
+/// Check cooperative cancellation and deadline inside worker pre/post validation loops.
+pub(super) fn check_worker_cancel_or_deadline(
+    cancel: &CancelSignal,
+    deadline: Option<Instant>,
+) -> Result<(), GpuError> {
+    if cancel.is_cancelled() {
+        return Err(GpuError::Cancelled(
+            "confined worker request cancelled".to_owned(),
+        ));
+    }
+    if let Some(limit_time) = deadline {
+        if Instant::now() >= limit_time {
+            return Err(GpuError::TimedOut(
+                "confined worker request exceeded deadline".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// NDJSON request frame sent from host to confined compute worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,13 +223,16 @@ pub(super) fn validate_worker_stats(stats: &VectorStats) -> Result<(), GpuError>
         stats.median,
         stats.l2_norm,
     ];
-    assert_all_finite(&fields, "worker_stats")
+    assert_all_finite_with_check(&fields, "worker_stats", VALIDATION_CANCEL_STRIDE, || Ok(()))
 }
 
-/// Validate worker-returned complex FFT bins have the expected length and finite components.
+/// Validate worker-returned complex FFT bins have the expected length and finite components,
+/// checking cooperative cancellation and deadline periodically.
 pub(super) fn validate_worker_complex(
     bins: &[ComplexF32],
     expected_len: usize,
+    cancel: &CancelSignal,
+    deadline: Option<Instant>,
 ) -> Result<(), GpuError> {
     if bins.len() != expected_len {
         return Err(GpuError::WorkerProtocol(format!(
@@ -211,6 +241,9 @@ pub(super) fn validate_worker_complex(
         )));
     }
     for (idx, bin) in bins.iter().enumerate() {
+        if idx.checked_rem(VALIDATION_CANCEL_STRIDE) == Some(0) {
+            check_worker_cancel_or_deadline(cancel, deadline)?;
+        }
         if !bin.re.is_finite() || !bin.im.is_finite() {
             return Err(GpuError::NonFiniteValue(format!(
                 "worker returned non-finite complex bin at index {idx}"
@@ -240,11 +273,14 @@ fn check_step_budget(steps: u64, label: &str, limits: &ComputeLimits) -> Result<
 }
 
 /// Validate all inputs, pre-allocation bounds, finiteness, and expressions before dispatching to
-/// an external worker.
+/// an external worker, respecting cooperative cancellation and deadline checks.
 pub(super) fn validate_and_normalize_op_request(
     request: ComputeOpRequest,
     limits: &ComputeLimits,
+    cancel: &CancelSignal,
+    deadline: Option<Instant>,
 ) -> Result<ValidatedWorkerOp, GpuError> {
+    check_worker_cancel_or_deadline(cancel, deadline)?;
     match request {
         ComputeOpRequest::Binary { op, lhs, rhs } => {
             let _lhs_bytes = limits.checked_element_bytes(lhs.len())?;
@@ -256,12 +292,23 @@ pub(super) fn validate_and_normalize_op_request(
             }
             let steps = u64::try_from(lhs.len()).unwrap_or(u64::MAX);
             check_step_budget(steps, "binary op", limits)?;
-            assert_all_finite(&lhs, "a")?;
-            assert_all_finite(&rhs, "b")?;
-            if op == BinaryOp::Div && rhs.contains(&0.0) {
-                return Err(GpuError::DivisionByZero(
-                    "division by zero in binary op".to_owned(),
-                ));
+            assert_all_finite_with_check(&lhs, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
+            assert_all_finite_with_check(&rhs, "b", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
+            if op == BinaryOp::Div {
+                for (idx, &val) in rhs.iter().enumerate() {
+                    if idx.checked_rem(VALIDATION_CANCEL_STRIDE) == Some(0) {
+                        check_worker_cancel_or_deadline(cancel, deadline)?;
+                    }
+                    if val == 0.0 {
+                        return Err(GpuError::DivisionByZero(
+                            "division by zero in binary op".to_owned(),
+                        ));
+                    }
+                }
             }
             let expected_len = if op == BinaryOp::Dot { 1 } else { lhs.len() };
             Ok(ValidatedWorkerOp {
@@ -275,7 +322,9 @@ pub(super) fn validate_and_normalize_op_request(
             let _bytes = limits.checked_element_bytes(input.len())?;
             let steps = u64::try_from(input.len()).unwrap_or(u64::MAX);
             check_step_budget(steps, "reduce", limits)?;
-            assert_all_finite(&input, "a")?;
+            assert_all_finite_with_check(&input, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
             Ok(ValidatedWorkerOp {
                 request: ComputeOpRequest::Reduce { op, input },
                 expected_len: 1,
@@ -284,10 +333,10 @@ pub(super) fn validate_and_normalize_op_request(
             })
         }
         ComputeOpRequest::Stats { input } => {
-            let _bytes = limits.checked_element_bytes(input.len())?;
-            let steps = u64::try_from(input.len()).unwrap_or(u64::MAX);
-            check_step_budget(steps, "stats", limits)?;
-            assert_all_finite(&input, "a")?;
+            let _steps = limits.checked_stats_steps(input.len())?;
+            assert_all_finite_with_check(&input, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
             let count = input.len();
             Ok(ValidatedWorkerOp {
                 request: ComputeOpRequest::Stats { input },
@@ -306,8 +355,12 @@ pub(super) fn validate_and_normalize_op_request(
             }
             let steps = u64::try_from(rows.len()).unwrap_or(u64::MAX);
             check_step_budget(steps, "similarity", limits)?;
-            assert_all_finite(&rows, "a")?;
-            assert_all_finite(&query, "b")?;
+            assert_all_finite_with_check(&rows, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
+            assert_all_finite_with_check(&query, "b", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
             let expected_len = rows.len().checked_div(query.len()).unwrap_or(0);
             Ok(ValidatedWorkerOp {
                 request: ComputeOpRequest::Similarity { op, rows, query },
@@ -324,8 +377,12 @@ pub(super) fn validate_and_normalize_op_request(
             cols,
         } => {
             let shape = limits.checked_matmul_shape(rows, inner, cols, lhs.len(), rhs.len())?;
-            assert_all_finite(&lhs, "a")?;
-            assert_all_finite(&rhs, "b")?;
+            assert_all_finite_with_check(&lhs, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
+            assert_all_finite_with_check(&rhs, "b", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
             Ok(ValidatedWorkerOp {
                 request: ComputeOpRequest::Matmul {
                     lhs,
@@ -360,8 +417,12 @@ pub(super) fn validate_and_normalize_op_request(
             };
             let shape =
                 limits.checked_conv1d_shape(signal.len(), klen, stride, pad_left, pad_right)?;
-            assert_all_finite(&signal, "a")?;
-            assert_all_finite(&kernel, "b")?;
+            assert_all_finite_with_check(&signal, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
+            assert_all_finite_with_check(&kernel, "b", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
             Ok(ValidatedWorkerOp {
                 request: ComputeOpRequest::Conv1d {
                     signal,
@@ -380,14 +441,18 @@ pub(super) fn validate_and_normalize_op_request(
             direction,
         } => {
             let _ops = limits.checked_fft_len(real.len())?;
-            assert_all_finite(&real, "a")?;
+            assert_all_finite_with_check(&real, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
             if let Some(ref im_vec) = imag {
                 if im_vec.len() != real.len() {
                     return Err(GpuError::InvalidArgument(
                         "fft imaginary vector length must match real vector length".to_owned(),
                     ));
                 }
-                assert_all_finite(im_vec, "b")?;
+                assert_all_finite_with_check(im_vec, "b", VALIDATION_CANCEL_STRIDE, || {
+                    check_worker_cancel_or_deadline(cancel, deadline)
+                })?;
             }
             let expected_len = real.len();
             Ok(ValidatedWorkerOp {
@@ -407,7 +472,9 @@ pub(super) fn validate_and_normalize_op_request(
             rhs,
         } => {
             let _bytes = limits.checked_element_bytes(lhs.len())?;
-            assert_all_finite(&lhs, "a")?;
+            assert_all_finite_with_check(&lhs, "a", VALIDATION_CANCEL_STRIDE, || {
+                check_worker_cancel_or_deadline(cancel, deadline)
+            })?;
             if let Some(ref rhs_vec) = rhs {
                 let _rhs_bytes = limits.checked_element_bytes(rhs_vec.len())?;
                 if rhs_vec.len() != lhs.len() {
@@ -415,7 +482,9 @@ pub(super) fn validate_and_normalize_op_request(
                         "eval secondary vector length must match primary vector length".to_owned(),
                     ));
                 }
-                assert_all_finite(rhs_vec, "b")?;
+                assert_all_finite_with_check(rhs_vec, "b", VALIDATION_CANCEL_STRIDE, || {
+                    check_worker_cancel_or_deadline(cancel, deadline)
+                })?;
             }
             let compiled = CompiledExpression::compile(&expression, limits)?;
             let len_u64 = u64::try_from(lhs.len()).unwrap_or(u64::MAX);
@@ -439,11 +508,15 @@ pub(super) fn validate_and_normalize_op_request(
     }
 }
 
-/// Validate and canonicalize a [`KernelOpRequest`] before transmitting it to an external worker.
+/// Validate and canonicalize a [`KernelOpRequest`] before transmitting it to an external worker,
+/// respecting cooperative cancellation and deadline checks.
 pub(super) fn validate_and_normalize_kernel_request(
     request: KernelOpRequest,
     limits: &ComputeLimits,
+    cancel: &CancelSignal,
+    deadline: Option<Instant>,
 ) -> Result<(KernelOpRequest, usize), GpuError> {
+    check_worker_cancel_or_deadline(cancel, deadline)?;
     if request.stages.is_empty() || request.stages.len() > limits.max_pipeline_stages {
         return Err(GpuError::LimitExceeded(format!(
             "kernel pipeline stage count ({}) must be in 1..={}",
@@ -453,18 +526,23 @@ pub(super) fn validate_and_normalize_kernel_request(
     }
     let expected_len = request.lhs.len();
     let _bytes = limits.checked_element_bytes(expected_len)?;
-    assert_all_finite(&request.lhs, "a")?;
+    assert_all_finite_with_check(&request.lhs, "a", VALIDATION_CANCEL_STRIDE, || {
+        check_worker_cancel_or_deadline(cancel, deadline)
+    })?;
     if let Some(ref rhs) = request.rhs {
         if rhs.len() != expected_len {
             return Err(GpuError::InvalidArgument(
                 "kernel secondary vector length must match primary vector length".to_owned(),
             ));
         }
-        assert_all_finite(rhs, "b")?;
+        assert_all_finite_with_check(rhs, "b", VALIDATION_CANCEL_STRIDE, || {
+            check_worker_cancel_or_deadline(cancel, deadline)
+        })?;
     }
     let mut canonical_stages = Vec::with_capacity(request.stages.len());
     let mut total_nodes: usize = 0;
     for stage_src in &request.stages {
+        check_worker_cancel_or_deadline(cancel, deadline)?;
         let compiled = CompiledExpression::compile(stage_src, limits)?;
         total_nodes = total_nodes
             .checked_add(compiled.node_count())

@@ -5,8 +5,9 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, BranchId, CapabilitySpec, ContentBlock, FsConstraints, LogicalCallId,
-    ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, RedirectPolicy,
+    ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch,
+    CapabilitySpec, ContentBlock, ContentDigest, FsConstraints, LeaseEpoch, LogicalCallId,
+    ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, PolicyEpoch, RedirectPolicy,
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
     ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
@@ -16,11 +17,12 @@ use oms_sdk::{
 };
 use oms_tool_gpu::{
     BinaryOp, CompiledExpression, ComputeBackendKind, ComputeBackendPort, ComputeLimits,
-    ComputeOpOutput, ComputeOpRequest, DevicePreference, FftDirection, GPU_COMPUTE_HANDLE,
-    GPU_KERNEL_HANDLE, GPU_KERNEL_TOOL_ID, GPU_TOOL_ID, GPU_WORKER_HANDLE, GpuDeviceInfo, GpuError,
-    GpuKernelTool, GpuTool, GpuToolConfig, KernelOpOutput, KernelOpRequest, KernelStageSpec,
-    MIN_TIMEOUT_MS, MODULE_ID, PUBLISHER_ID, ResidentBufferStore, SafeCpuComputeBackend,
-    module_manifest_toml, narrow_f64_to_finite_f32, validate_kernel_pipeline,
+    ComputeOpOutput, ComputeOpRequest, ConfinedComputeWorker, DevicePreference,
+    DuplexWorkerTransport, FftDirection, GPU_COMPUTE_HANDLE, GPU_KERNEL_HANDLE, GPU_KERNEL_TOOL_ID,
+    GPU_TOOL_ID, GPU_WORKER_HANDLE, GpuDeviceInfo, GpuError, GpuKernelTool, GpuTool, GpuToolConfig,
+    KernelOpOutput, KernelOpRequest, KernelStageSpec, MIN_TIMEOUT_MS, MODULE_ID, PUBLISHER_ID,
+    ReduceOp, ResidentBufferStore, SafeCpuComputeBackend, module_manifest_toml,
+    narrow_f64_to_finite_f32, validate_kernel_pipeline,
 };
 use serde_json::{Value, json};
 
@@ -1521,4 +1523,354 @@ async fn cpu_stats_enforces_max_step_budget_and_async_offload_cancels_skewed_sha
     tx.send(true).unwrap();
     let cancel_outcome = compute_task.await.unwrap();
     assert!(matches!(cancel_outcome, Err(GpuError::Cancelled(_))));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stats_charges_conservative_sort_cost_matches_exact_median_and_cancels_cooperatively() {
+    let cpu = SafeCpuComputeBackend::new();
+    // 16 elements: `reduce` costs 16 steps (fits inside 20), whereas `stats` must charge
+    // conservative O(n log n) median sort/selection cost (16 * (4 + 2) = 96 > 20) in BOTH CPU
+    // and worker pre-dispatch validation.
+    let tight_budget = ComputeLimits {
+        max_elements: 64,
+        max_step_budget: 20,
+        ..ComputeLimits::default()
+    };
+    let sample16: Vec<f32> = (1_u16..=16).map(f32::from).collect();
+    let reduce_ok = cpu
+        .execute_op_sync(
+            &ComputeOpRequest::Reduce {
+                op: ReduceOp::Sum,
+                input: sample16.clone(),
+            },
+            &tight_budget,
+            &CancelSignal::never(),
+        )
+        .unwrap();
+    assert_approx_slice(&reduce_ok.values, &[136.0], 1e-5);
+
+    let cpu_stats_err = cpu
+        .execute_op_sync(
+            &ComputeOpRequest::Stats {
+                input: sample16.clone(),
+            },
+            &tight_budget,
+            &CancelSignal::never(),
+        )
+        .unwrap_err();
+    assert!(matches!(cpu_stats_err, GpuError::LimitExceeded(_)));
+
+    let (host_to_worker, _worker_stdin) = tokio::io::duplex(4 * 1024);
+    let (_worker_stdout, host_from_worker) = tokio::io::duplex(4 * 1024);
+    let worker = ConfinedComputeWorker::with_transport(Arc::new(DuplexWorkerTransport::new(
+        host_from_worker,
+        host_to_worker,
+    )));
+    let worker_stats_err = worker
+        .execute_op(
+            ComputeOpRequest::Stats {
+                input: sample16.clone(),
+            },
+            &tight_budget,
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(worker_stats_err, GpuError::LimitExceeded(_)));
+
+    // Cooperative cancellation inside worker validation rejects a cancelled request BEFORE
+    // touching the worker transport.
+    let (cancel_tx, cancelled_signal) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    let cancelled_worker_val = worker
+        .execute_op(
+            ComputeOpRequest::Stats { input: sample16 },
+            &ComputeLimits::default(),
+            &cancelled_signal,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancelled_worker_val, GpuError::Cancelled(_)));
+
+    // Verify partial max-heapsort median matches `sort_by(f32::total_cmp)` bit-for-bit across
+    // odd/even sizes, duplicates, signed zeros, descending order, and pseudo-random sequences.
+    let default_limits = ComputeLimits::default();
+    let mut test_vectors: Vec<Vec<f32>> = vec![
+        vec![42.0],
+        vec![10.0, 2.0],
+        vec![-0.0, 0.0, -0.0, 0.0],
+        vec![5.0, 5.0, 5.0, 5.0, 5.0],
+        (0_i16..101)
+            .rev()
+            .map(|idx| f32::from(idx) - 50.0)
+            .collect(),
+    ];
+    for len in [3_usize, 4, 5, 7, 8, 15, 16, 63, 64, 255, 256] {
+        let mut state: u32 = 0x1234_5678 ^ u32::try_from(len).unwrap();
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let high_bits = u16::try_from(state >> 16).unwrap();
+            let signed = i16::from_ne_bytes(high_bits.to_ne_bytes());
+            values.push(f32::from(signed) * 0.25);
+        }
+        test_vectors.push(values);
+    }
+
+    for values in test_vectors {
+        let mut expected_sorted = values.clone();
+        expected_sorted.sort_by(f32::total_cmp);
+        let mid = expected_sorted.len() / 2;
+        let expected_med_f64 = if expected_sorted.len() % 2 == 1 {
+            f64::from(expected_sorted[mid])
+        } else {
+            f64::midpoint(
+                f64::from(expected_sorted[mid - 1]),
+                f64::from(expected_sorted[mid]),
+            )
+        };
+        let expected_med = narrow_f64_to_finite_f32(expected_med_f64, "oracle_median").unwrap();
+
+        let out = cpu
+            .execute_op_sync(
+                &ComputeOpRequest::Stats {
+                    input: values.clone(),
+                },
+                &default_limits,
+                &CancelSignal::never(),
+            )
+            .unwrap();
+        let stats = out.stats.unwrap();
+        assert_eq!(
+            stats.median.to_bits(),
+            expected_med.to_bits(),
+            "median mismatch for len={}",
+            values.len()
+        );
+        assert_eq!(
+            out.steps_executed,
+            default_limits.checked_stats_steps(values.len()).unwrap()
+        );
+    }
+
+    // Large `stats` workload cancels cooperatively mid-median-selection when CancelSignal fires
+    // without blocking the single-threaded async runtime.
+    let backend = Arc::new(SafeCpuComputeBackend::new());
+    let large_input: Vec<f32> = (0..262_144_u32)
+        .rev()
+        .map(|idx| {
+            let bucket = u16::try_from((idx.wrapping_mul(2_654_435_761)) >> 16).unwrap();
+            f32::from(bucket)
+        })
+        .collect();
+    let (tx, signal) = CancelSignal::channel();
+    let backend_clone = Arc::clone(&backend);
+    let stats_limits = ComputeLimits::default();
+    let stats_task = tokio::spawn(async move {
+        backend_clone
+            .execute_op(
+                ComputeOpRequest::Stats { input: large_input },
+                &stats_limits,
+                &signal,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tx.send(true).unwrap();
+    let stats_cancel = stats_task.await.unwrap();
+    assert!(matches!(stats_cancel, Err(GpuError::Cancelled(_))));
+
+    // Dropping the `execute_op` future directly without firing `CancelSignal` also triggers
+    // `AbortOnDrop`, cooperatively stopping the blocking task instead of letting it run to
+    // completion.
+    let drop_input: Vec<f32> = (0..262_144_u32)
+        .rev()
+        .map(|idx| {
+            let bucket = u16::try_from((idx.wrapping_mul(2_654_435_761)) >> 16).unwrap();
+            f32::from(bucket)
+        })
+        .collect();
+    let drop_outcome = tokio::time::timeout(
+        Duration::from_millis(1),
+        backend.execute_op(
+            ComputeOpRequest::Stats { input: drop_input },
+            &ComputeLimits::default(),
+            &CancelSignal::never(),
+        ),
+    )
+    .await;
+    assert!(drop_outcome.is_err());
+}
+
+#[tokio::test]
+async fn authoritative_session_revocation_and_epoch_rotation_purge_resident_buffers() {
+    let limits = ComputeLimits {
+        max_resident_bytes_per_session: 32,
+        max_total_resident_bytes: 32,
+        ..ComputeLimits::default()
+    };
+    let store = Arc::new(ResidentBufferStore::new());
+    let cpu = Arc::new(SafeCpuComputeBackend::new());
+    let config = GpuToolConfig::new().with_limits(limits);
+    let gpu = GpuTool::with_backends(config.clone(), Arc::clone(&cpu), None, Arc::clone(&store));
+    let kernel = GpuKernelTool::with_backends(config, cpu, None, Arc::clone(&store));
+
+    let session_a = SessionId::new(501);
+    let session_b = SessionId::new(502);
+    let gpu_grants = spawn_grant(&[GPU_COMPUTE_HANDLE]);
+    let kernel_grants = spawn_grant(&[GPU_KERNEL_HANDLE]);
+
+    // Session A consumes 24 of 32 global bytes.
+    let alloc_a = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_a,
+                json!({"op": "resident_alloc", "a": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "label": "secret_a"}),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    let buf_a = alloc_a.details_json["buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(store.global_stats(), (24, 1));
+
+    // Session B cannot allocate 16 bytes while Session A holds 24 of 32 bytes.
+    let quota_full = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_b,
+                json!({"op": "resident_alloc", "a": [1.0, 2.0, 3.0, 4.0]}),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(quota_full, SdkError::InvalidArgument(_)));
+
+    // Authoritative revocation of Session A immediately frees handles & bytes and blocks reuse.
+    assert_eq!(gpu.revoke_session(session_a), 1);
+    assert_eq!(store.global_stats(), (0, 0));
+    assert!(store.is_session_revoked(session_a));
+    assert!(matches!(
+        store.read(session_a, &buf_a),
+        Err(GpuError::CapabilityDenied(_))
+    ));
+
+    // Every further invocation from revoked Session A fails closed on both `gpu` and `gpu_kernel`.
+    for args in [
+        json!({"op": "info"}),
+        json!({"op": "resident_list"}),
+        json!({"op": "resident_alloc", "a": [1.0]}),
+        json!({"op": "sum", "a": [1.0]}),
+    ] {
+        let denied = gpu
+            .execute(
+                make_invocation(GPU_TOOL_ID, session_a, args, gpu_grants.clone()),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+    }
+    let denied_kernel = kernel
+        .execute(
+            make_invocation(
+                GPU_KERNEL_TOOL_ID,
+                session_a,
+                json!({"expression": "x + 1", "a": [1.0]}),
+                kernel_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(denied_kernel, SdkError::CapabilityDenied(_)));
+
+    // Session B can now claim the reclaimed global quota, bound to fencing epochs (1, 1, 1).
+    let make_binding = |sid: SessionId, lease: u64, policy: u64, cap: u64| AuthorizationBinding {
+        module_digest: ArtifactDigest::sha256_of(b"oms-tool-gpu"),
+        tool_id: GPU_TOOL_ID.to_owned(),
+        finalized_op_digest: ContentDigest::sha256_of(b"{}"),
+        resolved_resource_ids: Vec::new(),
+        logical_call_id: LogicalCallId::initial(),
+        session_id: sid,
+        branch_id: BranchId::initial(),
+        lease_epoch: LeaseEpoch::new(lease),
+        policy_epoch: PolicyEpoch::new(policy),
+        capability_epoch: CapabilityEpoch::new(cap),
+    };
+
+    let mut inv_b1 = make_invocation(
+        GPU_TOOL_ID,
+        session_b,
+        json!({"op": "resident_alloc", "a": [10.0, 20.0, 30.0, 40.0], "label": "epoch1"}),
+        gpu_grants.clone(),
+    );
+    inv_b1.binding = Some(make_binding(session_b, 1, 1, 1));
+    let alloc_b = gpu
+        .execute(inv_b1, make_ctx(CancelSignal::never()))
+        .await
+        .unwrap();
+    let buf_b = alloc_b.details_json["buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(store.global_stats(), (16, 1));
+
+    // Mismatched binding session_id fails closed.
+    let mut wrong_binding_inv = make_invocation(
+        GPU_TOOL_ID,
+        session_b,
+        json!({"op": "resident_list"}),
+        gpu_grants.clone(),
+    );
+    wrong_binding_inv.binding = Some(make_binding(SessionId::new(999), 1, 1, 1));
+    assert!(matches!(
+        gpu.execute(wrong_binding_inv, make_ctx(CancelSignal::never()))
+            .await
+            .unwrap_err(),
+        SdkError::CapabilityDenied(_)
+    ));
+
+    // Advancing `capability_epoch` to 2 authoritatively purges Session B's superseded epoch-1
+    // resident buffers and reclaims bytes immediately.
+    let mut rotated_inv = make_invocation(
+        GPU_TOOL_ID,
+        session_b,
+        json!({"op": "resident_list"}),
+        gpu_grants.clone(),
+    );
+    rotated_inv.binding = Some(make_binding(session_b, 1, 1, 2));
+    let rotated_list = gpu
+        .execute(rotated_inv, make_ctx(CancelSignal::never()))
+        .await
+        .unwrap();
+    assert_eq!(rotated_list.details_json["count"], 0);
+    assert_eq!(store.global_stats(), (0, 0));
+    assert!(matches!(
+        store.read(session_b, &buf_b),
+        Err(GpuError::NotFound(_))
+    ));
+
+    // Regressed (stale) epoch 1 is now rejected fail-closed.
+    let mut stale_inv = make_invocation(
+        GPU_TOOL_ID,
+        session_b,
+        json!({"op": "resident_list"}),
+        gpu_grants,
+    );
+    stale_inv.binding = Some(make_binding(session_b, 1, 1, 1));
+    assert!(matches!(
+        gpu.execute(stale_inv, make_ctx(CancelSignal::never()))
+            .await
+            .unwrap_err(),
+        SdkError::CapabilityDenied(_)
+    ));
 }

@@ -18,20 +18,27 @@ use crate::{
     backend::{ComputeBackendPort, ComputeOpOutput, ComputeOpRequest, SafeCpuComputeBackend},
     error::GpuError,
     input::{
-        build_sanitized_tool_output, expect_strict_object, extract_bounded_f32_vector,
-        extract_device_preference, extract_optional_str, extract_optional_u64,
-        extract_optional_usize, preview_values_json,
+        expect_strict_object, extract_bounded_f32_vector, extract_device_preference,
+        extract_optional_str, extract_optional_u64, extract_optional_usize,
     },
     limits::ComputeLimits,
+    output::{
+        build_resident_read_response, build_validated_tool_output, finalize_compute_response,
+        will_exceed_inline_budget,
+    },
     policy::{
         GpuToolConfig, authorize_gpu_invocation, gpu_required_capabilities, has_worker_capability,
     },
-    resident::ResidentBufferStore,
+    resident::{ConnectionSessionScope, ResidentBufferStore},
     types::{
-        BinaryOp, ConvPadding, DevicePreference, FftDirection, GPU_TOOL_ID, ReduceOp,
-        ResidentBufferInfo, SimilarityOp,
+        BinaryOp, ConvPadding, DevicePreference, FftDirection, GPU_TOOL_ID, ReduceOp, SimilarityOp,
     },
 };
+
+/// Teardown headroom added to the outer safety-net timeout when a backend manages its own inner
+/// deadline and process-tree cleanup, preventing the outer future from dropping before worker
+/// teardown finishes.
+const BACKEND_TEARDOWN_HEADROOM_MS: u64 = 2_000;
 
 const GPU_ALLOWED_KEYS: &[&str] = &[
     "op",
@@ -42,6 +49,8 @@ const GPU_ALLOWED_KEYS: &[&str] = &[
     "buffer_id",
     "label",
     "store_as",
+    "offset",
+    "limit",
     "rows",
     "inner",
     "cols",
@@ -151,6 +160,7 @@ pub struct GpuTool {
     cpu_backend: Arc<SafeCpuComputeBackend>,
     worker_backend: Option<Arc<dyn ComputeBackendPort>>,
     resident_store: Arc<ResidentBufferStore>,
+    connection_scope: Option<Arc<ConnectionSessionScope>>,
 }
 
 impl std::fmt::Debug for GpuTool {
@@ -188,7 +198,13 @@ impl GpuTool {
             cpu_backend,
             worker_backend,
             resident_store,
+            connection_scope: None,
         }
+    }
+
+    pub(crate) fn with_connection_scope(mut self, scope: Arc<ConnectionSessionScope>) -> Self {
+        self.connection_scope = Some(scope);
+        self
     }
 
     /// Borrow the tool's [`GpuToolConfig`].
@@ -199,6 +215,12 @@ impl GpuTool {
     /// Borrow the shared session-fenced [`ResidentBufferStore`].
     pub fn resident_store(&self) -> &Arc<ResidentBufferStore> {
         &self.resident_store
+    }
+
+    /// Authoritatively revoke `session_id`: immediately release and zeroize all resident buffers
+    /// owned by `session_id` and deny every future invocation from that session fail-closed.
+    pub fn revoke_session(&self, session_id: SessionId) -> usize {
+        self.resident_store.revoke_session(session_id)
     }
 
     fn select_backend(
@@ -278,17 +300,24 @@ impl GpuTool {
     ) -> Result<ComputeOpOutput, GpuError> {
         let mut scoped_limits = limits.clone();
         scoped_limits.timeout_ms = timeout_ms;
-        let deadline = Duration::from_millis(timeout_ms);
-        match tokio::time::timeout(
+        let outer_ms = if backend.manages_internal_deadline() {
+            timeout_ms.saturating_add(BACKEND_TEARDOWN_HEADROOM_MS)
+        } else {
+            timeout_ms
+        };
+        let deadline = Duration::from_millis(outer_ms);
+        if let Ok(res) = tokio::time::timeout(
             deadline,
             backend.execute_op(request, &scoped_limits, cancel),
         )
         .await
         {
-            Ok(res) => res,
-            Err(_) => Err(GpuError::TimedOut(format!(
+            res
+        } else {
+            backend.cleanup_after_interrupt().await;
+            Err(GpuError::TimedOut(format!(
                 "gpu compute timed out after {timeout_ms} ms"
-            ))),
+            )))
         }
     }
 
@@ -299,17 +328,29 @@ impl GpuTool {
         caller: SessionId,
         limits: &ComputeLimits,
     ) -> Result<ToolOutput, GpuError> {
+        let has_key = |key: &str| obj.get(key).is_some_and(|val| !val.is_null());
+        if op != GpuOp::ResidentRead && (has_key("offset") || has_key("limit")) {
+            return Err(GpuError::InvalidArgument(format!(
+                "`{}` does not accept `offset` or `limit`",
+                op.as_str()
+            )));
+        }
         match op {
             GpuOp::ResidentAlloc => {
                 let data =
                     self.require_vector(obj, "a", "a_buffer", caller, limits, "resident_alloc")?;
                 let label = extract_optional_str(obj, "label")?;
-                let info = self.resident_store.alloc(caller, data, label, limits)?;
+                let staged = self
+                    .resident_store
+                    .stage_alloc(caller, data, label, limits)?;
+                let info = staged.info();
                 let summary = json!({
                     "op": "resident_alloc",
                     "buffer": info,
                 });
-                Ok(build_sanitized_tool_output(&summary, summary.clone()))
+                let output = build_validated_tool_output(&summary, summary.clone(), limits)?;
+                let _committed = staged.commit()?;
+                Ok(output)
             }
             GpuOp::ResidentRead => {
                 let buffer_id = extract_optional_str(obj, "buffer_id")?
@@ -317,19 +358,16 @@ impl GpuTool {
                     .ok_or_else(|| {
                         GpuError::InvalidArgument("`resident_read` requires `buffer_id`".to_owned())
                     })?;
-                let (info, values) = self.resident_store.read(caller, buffer_id)?;
-                let preview = preview_values_json(&values, limits.max_output_preview_elements);
-                let summary = json!({
-                    "op": "resident_read",
-                    "buffer": info,
-                    "result": preview,
-                });
-                let details = json!({
-                    "op": "resident_read",
-                    "buffer": info,
-                    "values": values,
-                });
-                Ok(build_sanitized_tool_output(&summary, details))
+                let offset = extract_optional_usize(obj, "offset")?.unwrap_or(0);
+                let explicit_limit = extract_optional_usize(obj, "limit")?;
+                build_resident_read_response(
+                    &self.resident_store,
+                    caller,
+                    buffer_id,
+                    offset,
+                    explicit_limit,
+                    limits,
+                )
             }
             GpuOp::ResidentFree => {
                 let buffer_id = extract_optional_str(obj, "buffer_id")?
@@ -342,7 +380,7 @@ impl GpuTool {
                     "op": "resident_free",
                     "freed": info,
                 });
-                Ok(build_sanitized_tool_output(&summary, summary.clone()))
+                build_validated_tool_output(&summary, summary.clone(), limits)
             }
             GpuOp::ResidentList => {
                 let buffers = self.resident_store.list(caller);
@@ -355,7 +393,7 @@ impl GpuTool {
                     "session_bytes": session_bytes,
                     "buffers": buffers,
                 });
-                Ok(build_sanitized_tool_output(&summary, summary.clone()))
+                build_validated_tool_output(&summary, summary.clone(), limits)
             }
             _ => Err(GpuError::InvalidArgument(
                 "unexpected non-resident op routed to resident handler".to_owned(),
@@ -424,6 +462,8 @@ fn gpu_input_schema_json() -> Value {
             "buffer_id": { "type": "string" },
             "label": { "type": "string" },
             "store_as": { "type": "string" },
+            "offset": { "type": "integer", "minimum": 0 },
+            "limit": { "type": "integer", "minimum": 1 },
             "rows": { "type": "integer", "minimum": 1 },
             "inner": { "type": "integer", "minimum": 1 },
             "cols": { "type": "integer", "minimum": 1 },
@@ -493,6 +533,13 @@ impl Tool for GpuTool {
             .await?;
 
         let caller = invocation.session_id;
+        let _superseded = self
+            .resident_store
+            .enforce_session_active(caller, invocation.binding.as_ref())?;
+        if let Some(ref scope) = self.connection_scope {
+            scope.track(caller);
+        }
+
         if matches!(
             op,
             GpuOp::ResidentAlloc | GpuOp::ResidentRead | GpuOp::ResidentFree | GpuOp::ResidentList
@@ -516,34 +563,66 @@ impl Tool for GpuTool {
                 "op": "info",
                 "device_info": info,
             });
-            return Ok(build_sanitized_tool_output(&summary, summary.clone()));
+            return Ok(build_validated_tool_output(
+                &summary,
+                summary.clone(),
+                limits,
+            )?);
         }
 
         if op == GpuOp::Warm {
             let mut scoped_limits = limits.clone();
             scoped_limits.timeout_ms = timeout_ms;
-            let mut cancel_watch = ctx.cancel.clone();
-            let warm_res = tokio::select! {
-                biased;
-                () = cancel_watch.cancelled() => {
-                    Err(GpuError::Cancelled("gpu warm cancelled".to_owned()))
-                }
-                timed = tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    backend.warm(
+            let warm_res = if backend.manages_internal_deadline() {
+                let outer_ms = timeout_ms.saturating_add(BACKEND_TEARDOWN_HEADROOM_MS);
+                if let Ok(res) = tokio::time::timeout(
+                    Duration::from_millis(outer_ms),
+                    backend.warm_with_cancel(
                         &scoped_limits,
                         res_bytes,
                         res_count,
                         self.config.allow_custom_kernels,
+                        &ctx.cancel,
                     ),
-                ) => {
-                    match timed {
-                        Ok(res) => res,
-                        Err(_) => Err(GpuError::TimedOut(format!(
-                            "gpu warm timed out after {timeout_ms} ms"
-                        ))),
-                    }
+                )
+                .await
+                {
+                    res
+                } else {
+                    backend.cleanup_after_interrupt().await;
+                    Err(GpuError::TimedOut(format!(
+                        "gpu warm timed out after {timeout_ms} ms"
+                    )))
                 }
+            } else {
+                let mut cancel_watch = ctx.cancel.clone();
+                let res = tokio::select! {
+                    biased;
+                    () = cancel_watch.cancelled() => {
+                        Err(GpuError::Cancelled("gpu warm cancelled".to_owned()))
+                    }
+                    timed = tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        backend.warm_with_cancel(
+                            &scoped_limits,
+                            res_bytes,
+                            res_count,
+                            self.config.allow_custom_kernels,
+                            &ctx.cancel,
+                        ),
+                    ) => {
+                        match timed {
+                            Ok(inner) => inner,
+                            Err(_) => Err(GpuError::TimedOut(format!(
+                                "gpu warm timed out after {timeout_ms} ms"
+                            ))),
+                        }
+                    }
+                };
+                if matches!(res, Err(GpuError::TimedOut(_) | GpuError::Cancelled(_))) {
+                    backend.cleanup_after_interrupt().await;
+                }
+                res
             };
             let mut info = warm_res?;
             info.worker_available = self.worker_backend.is_some();
@@ -551,11 +630,29 @@ impl Tool for GpuTool {
                 "op": "warm",
                 "device_info": info,
             });
-            return Ok(build_sanitized_tool_output(&summary, summary.clone()));
+            return Ok(build_validated_tool_output(
+                &summary,
+                summary.clone(),
+                limits,
+            )?);
         }
 
         let store_as = extract_optional_str(obj, "store_as")?.map(str::to_owned);
         let request = self.build_compute_request(op, obj, caller, limits)?;
+
+        // Budget serialized response and required resident storage BEFORE dispatching compute.
+        let (expected_output_len, has_complex) = expected_op_output_shape(&request, limits)?;
+        let overflow_label = format!("overflow:{}", op.as_str());
+        if store_as.is_some() || will_exceed_inline_budget(expected_output_len, has_complex, limits)
+        {
+            let label = store_as.as_deref().or(Some(overflow_label.as_str()));
+            let _bytes = self.resident_store.check_alloc_capacity(
+                caller,
+                expected_output_len,
+                label,
+                limits,
+            )?;
+        }
 
         let started = Instant::now();
         let output = self
@@ -563,40 +660,84 @@ impl Tool for GpuTool {
             .await?;
         let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-        let stored_buffer: Option<ResidentBufferInfo> = match store_as.as_deref() {
-            Some(label) => Some(self.resident_store.alloc(
-                caller,
-                output.values.clone(),
-                Some(label),
-                limits,
-            )?),
-            None => None,
-        };
+        Ok(finalize_compute_response(
+            op.as_str(),
+            output,
+            elapsed_micros,
+            caller,
+            store_as.as_deref(),
+            &self.resident_store,
+            limits,
+        )?)
+    }
+}
 
-        let clean_device = sanitize_terminal_text(&output.device_name);
-        let preview = preview_values_json(&output.values, limits.max_output_preview_elements);
-        let summary = json!({
-            "op": op.as_str(),
-            "device": clean_device,
-            "backend": output.backend,
-            "result": preview,
-            "stats": output.stats,
-            "stored_buffer": stored_buffer,
-            "steps_executed": output.steps_executed,
-            "elapsed_micros": elapsed_micros,
-        });
-        let details = json!({
-            "op": op.as_str(),
-            "device": clean_device,
-            "backend": output.backend,
-            "values": output.values,
-            "complex_values": output.complex_values,
-            "stats": output.stats,
-            "stored_buffer": stored_buffer,
-            "steps_executed": output.steps_executed,
-            "elapsed_micros": elapsed_micros,
-        });
-        Ok(build_sanitized_tool_output(&summary, details))
+fn expected_op_output_shape(
+    request: &ComputeOpRequest,
+    limits: &ComputeLimits,
+) -> Result<(usize, bool), GpuError> {
+    match request {
+        ComputeOpRequest::Binary { op, lhs, rhs } => {
+            if lhs.len() != rhs.len() {
+                return Err(GpuError::InvalidArgument(format!(
+                    "binary op requires equal vector lengths: a.len()={}, b.len()={}",
+                    lhs.len(),
+                    rhs.len()
+                )));
+            }
+            if *op == BinaryOp::Dot {
+                Ok((1, false))
+            } else {
+                Ok((lhs.len(), false))
+            }
+        }
+        ComputeOpRequest::Reduce { .. } => Ok((1, false)),
+        ComputeOpRequest::Stats { .. } => Ok((5, false)),
+        ComputeOpRequest::Similarity { rows, query, .. } => {
+            if rows.len().checked_rem(query.len()) != Some(0) {
+                return Err(GpuError::InvalidArgument(format!(
+                    "similarity requires `a.len()` ({}) to be a multiple of `b.len()` ({})",
+                    rows.len(),
+                    query.len()
+                )));
+            }
+            Ok((rows.len().checked_div(query.len()).unwrap_or(0), false))
+        }
+        ComputeOpRequest::Matmul {
+            lhs,
+            rhs,
+            rows,
+            inner,
+            cols,
+        } => {
+            let shape = limits.checked_matmul_shape(*rows, *inner, *cols, lhs.len(), rhs.len())?;
+            Ok((shape.output_len, false))
+        }
+        ComputeOpRequest::Conv1d {
+            signal,
+            kernel,
+            stride,
+            padding,
+        } => {
+            let klen = kernel.len();
+            let (pad_left, pad_right) = match padding {
+                ConvPadding::Valid => (0, 0),
+                ConvPadding::Same => {
+                    let total = klen.saturating_sub(1);
+                    let left = total.checked_div(2).unwrap_or(0);
+                    (left, total.saturating_sub(left))
+                }
+                ConvPadding::Full => {
+                    let edge = klen.saturating_sub(1);
+                    (edge, edge)
+                }
+            };
+            let shape =
+                limits.checked_conv1d_shape(signal.len(), klen, *stride, pad_left, pad_right)?;
+            Ok((shape.output_len, false))
+        }
+        ComputeOpRequest::Fft { real, .. } => Ok((real.len(), true)),
+        ComputeOpRequest::Eval { lhs, .. } => Ok((lhs.len(), false)),
     }
 }
 
@@ -610,6 +751,11 @@ impl GpuTool {
     ) -> Result<ComputeOpRequest, GpuError> {
         let name = op.as_str();
         let has_key = |key: &str| obj.get(key).is_some_and(|val| !val.is_null());
+        if has_key("offset") || has_key("limit") {
+            return Err(GpuError::InvalidArgument(format!(
+                "`{name}` does not accept `offset` or `limit`"
+            )));
+        }
         if op != GpuOp::Matmul && (has_key("rows") || has_key("inner") || has_key("cols")) {
             return Err(GpuError::InvalidArgument(format!(
                 "`{name}` does not accept `rows`, `inner`, or `cols`"

@@ -6,7 +6,7 @@ use crate::{
     backend::ComputeOpOutput,
     error::GpuError,
     expression::{CompiledExpression, ElementEvalContext},
-    limits::{assert_all_finite, narrow_f64_to_finite_f32},
+    limits::{assert_all_finite_with_check, narrow_f64_to_finite_f32},
     types::{ComplexF32, ComputeBackendKind, ConvPadding, FftDirection},
 };
 
@@ -20,8 +20,8 @@ pub(super) fn execute_matmul(
     let shape = exec_ctx
         .limits
         .checked_matmul_shape(rows, inner, cols, lhs.len(), rhs.len())?;
-    assert_all_finite(lhs, "a")?;
-    assert_all_finite(rhs, "b")?;
+    assert_all_finite_with_check(lhs, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
+    assert_all_finite_with_check(rhs, "b", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
 
     let mut out = Vec::with_capacity(shape.output_len);
     let mut ops_since_check: usize = 0;
@@ -87,8 +87,8 @@ pub(super) fn execute_conv1d(
         exec_ctx
             .limits
             .checked_conv1d_shape(signal.len(), klen, stride, pad_left, pad_right)?;
-    assert_all_finite(signal, "a")?;
-    assert_all_finite(kernel, "b")?;
+    assert_all_finite_with_check(signal, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
+    assert_all_finite_with_check(kernel, "b", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
 
     let mut out = Vec::with_capacity(shape.output_len);
     let mut ops_since_check: usize = 0;
@@ -128,7 +128,7 @@ pub(super) fn execute_fft(
     exec_ctx: CpuExecContext<'_>,
 ) -> Result<ComputeOpOutput, GpuError> {
     let estimated_ops = exec_ctx.limits.checked_fft_len(real.len())?;
-    assert_all_finite(real, "a")?;
+    assert_all_finite_with_check(real, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
     if let Some(imag) = imag_opt {
         if imag.len() != real.len() {
             return Err(GpuError::InvalidArgument(format!(
@@ -137,12 +137,15 @@ pub(super) fn execute_fft(
                 real.len()
             )));
         }
-        assert_all_finite(imag, "b")?;
+        assert_all_finite_with_check(imag, "b", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
     }
 
     let len = real.len();
     let mut bins: Vec<(f64, f64)> = Vec::with_capacity(len);
     for (idx, &re_val) in real.iter().enumerate() {
+        if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
+            exec_ctx.check_budget()?;
+        }
         let im_val = imag_opt
             .and_then(|slice| slice.get(idx).copied())
             .unwrap_or(0.0);
@@ -153,6 +156,9 @@ pub(super) fn execute_fft(
     if log_len > 0 {
         let shift = usize::BITS.saturating_sub(log_len);
         for idx in 0..len {
+            if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
+                exec_ctx.check_budget()?;
+            }
             let rev = idx.reverse_bits() >> shift;
             if idx < rev && rev < len {
                 bins.swap(idx, rev);
@@ -233,7 +239,10 @@ pub(super) fn execute_fft(
 
     let mut complex_values = Vec::with_capacity(len);
     let mut magnitudes = Vec::with_capacity(len);
-    for (re_raw, im_raw) in bins {
+    for (idx, (re_raw, im_raw)) in bins.into_iter().enumerate() {
+        if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
+            exec_ctx.check_budget()?;
+        }
         let re_scaled = re_raw * scale;
         let im_scaled = im_raw * scale;
         let re = narrow_f64_to_finite_f32(re_scaled, "fft.re")?;
@@ -260,7 +269,7 @@ pub(super) fn execute_eval(
     exec_ctx: CpuExecContext<'_>,
 ) -> Result<ComputeOpOutput, GpuError> {
     let _lhs_bytes = exec_ctx.limits.checked_element_bytes(lhs.len())?;
-    assert_all_finite(lhs, "a")?;
+    assert_all_finite_with_check(lhs, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
     if let Some(rhs) = rhs_opt {
         let _rhs_bytes = exec_ctx.limits.checked_element_bytes(rhs.len())?;
         if rhs.len() != lhs.len() {
@@ -270,7 +279,7 @@ pub(super) fn execute_eval(
                 lhs.len()
             )));
         }
-        assert_all_finite(rhs, "b")?;
+        assert_all_finite_with_check(rhs, "b", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
     }
 
     let compiled = CompiledExpression::compile(expression, exec_ctx.limits)?;

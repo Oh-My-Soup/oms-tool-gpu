@@ -107,7 +107,25 @@ pub fn exact_usize_to_f32(value: usize, context: &str) -> Result<f32, GpuError> 
 /// Verify that every element in `values` is a finite `f32`, failing closed on the first `NaN` or
 /// infinity.
 pub fn assert_all_finite(values: &[f32], field_name: &str) -> Result<(), GpuError> {
+    assert_all_finite_with_check(values, field_name, usize::MAX, || Ok(()))
+}
+
+/// Verify that every element in `values` is a finite `f32`, invoking `on_stride` every `stride`
+/// elements (and before index `0`) for cooperative cancellation and deadline checks.
+pub(crate) fn assert_all_finite_with_check<F>(
+    values: &[f32],
+    field_name: &str,
+    stride: usize,
+    mut on_stride: F,
+) -> Result<(), GpuError>
+where
+    F: FnMut() -> Result<(), GpuError>,
+{
+    let effective_stride = stride.max(1);
     for (idx, val) in values.iter().enumerate() {
+        if idx.checked_rem(effective_stride) == Some(0) {
+            on_stride()?;
+        }
         if !val.is_finite() {
             return Err(GpuError::NonFiniteValue(format!(
                 "`{field_name}` contains non-finite f32 value at index {idx}"

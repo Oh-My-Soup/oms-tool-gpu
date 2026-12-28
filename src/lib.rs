@@ -25,6 +25,7 @@ pub mod gpu_tool;
 mod input;
 pub mod kernel_tool;
 pub mod limits;
+mod output;
 pub mod policy;
 pub mod resident;
 pub mod types;
@@ -35,6 +36,7 @@ use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 pub use oms_sdk::Tool as ToolExecutor;
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use crate::{
     backend::{
@@ -54,19 +56,19 @@ pub use crate::{
         DEFAULT_MAX_FFT_LEN, DEFAULT_MAX_INVOCATIONS_PER_WORKGROUP, DEFAULT_MAX_ITERATIONS,
         DEFAULT_MAX_MATMUL_MACS, DEFAULT_MAX_MATRIX_DIM, DEFAULT_MAX_OUTPUT_PREVIEW_ELEMENTS,
         DEFAULT_MAX_PIPELINE_STAGES, DEFAULT_MAX_RESIDENT_BUFFERS_PER_SESSION,
-        DEFAULT_MAX_RESIDENT_BYTES_PER_SESSION, DEFAULT_MAX_STEP_BUDGET,
-        DEFAULT_MAX_TOTAL_INVOCATIONS, DEFAULT_MAX_TOTAL_RESIDENT_BYTES,
+        DEFAULT_MAX_RESIDENT_BYTES_PER_SESSION, DEFAULT_MAX_RESPONSE_BYTES,
+        DEFAULT_MAX_STEP_BUDGET, DEFAULT_MAX_TOTAL_INVOCATIONS, DEFAULT_MAX_TOTAL_RESIDENT_BYTES,
         DEFAULT_MAX_WORKER_FRAME_BYTES, DEFAULT_MAX_WORKGROUP_SIZE, DEFAULT_MAX_WORKGROUPS,
         DEFAULT_TIMEOUT_MS, F32_BYTES, HARD_MAX_CONV_KERNEL_LEN, HARD_MAX_CONV_OPS,
         HARD_MAX_ELEMENTS, HARD_MAX_EXPR_BYTES, HARD_MAX_EXPR_DEPTH, HARD_MAX_EXPR_NODES,
         HARD_MAX_FFT_LEN, HARD_MAX_INVOCATIONS_PER_WORKGROUP, HARD_MAX_ITERATIONS,
         HARD_MAX_MATMUL_MACS, HARD_MAX_MATRIX_DIM, HARD_MAX_OUTPUT_PREVIEW_ELEMENTS,
         HARD_MAX_PIPELINE_STAGES, HARD_MAX_RESIDENT_BUFFERS_PER_SESSION,
-        HARD_MAX_RESIDENT_BYTES_PER_SESSION, HARD_MAX_STEP_BUDGET, HARD_MAX_TIMEOUT_MS,
-        HARD_MAX_TOTAL_INVOCATIONS, HARD_MAX_TOTAL_RESIDENT_BYTES, HARD_MAX_WORKER_FRAME_BYTES,
-        HARD_MAX_WORKGROUP_SIZE, HARD_MAX_WORKGROUPS, MIN_TIMEOUT_MS, ValidatedConv1dShape,
-        ValidatedDispatchBudget, ValidatedMatmulShape, assert_all_finite, exact_usize_to_f32,
-        narrow_f64_to_finite_f32,
+        HARD_MAX_RESIDENT_BYTES_PER_SESSION, HARD_MAX_RESPONSE_BYTES, HARD_MAX_STEP_BUDGET,
+        HARD_MAX_TIMEOUT_MS, HARD_MAX_TOTAL_INVOCATIONS, HARD_MAX_TOTAL_RESIDENT_BYTES,
+        HARD_MAX_WORKER_FRAME_BYTES, HARD_MAX_WORKGROUP_SIZE, HARD_MAX_WORKGROUPS,
+        MIN_RESPONSE_BYTES, MIN_TIMEOUT_MS, ValidatedConv1dShape, ValidatedDispatchBudget,
+        ValidatedMatmulShape, assert_all_finite, exact_usize_to_f32, narrow_f64_to_finite_f32,
     },
     policy::{
         DEFAULT_AUTHORIZATION_DOMAIN_ID, GpuToolConfig, authorize_gpu_invocation,
@@ -107,8 +109,14 @@ pub fn handshake_info(limits: &WireLimits) -> HandshakeInfo {
     )
 }
 
+use crate::resident::ConnectionSessionScope;
+
 /// Build a ready-to-serve [`RpcToolServer`] hosting [`GpuTool`] and [`GpuKernelTool`] sharing one
 /// session-fenced [`ResidentBufferStore`].
+///
+/// Every session that executes on the returned server is bound to a per-connection lifecycle
+/// scope that releases and zeroizes all of that connection's resident buffers via
+/// [`ResidentBufferStore::release_session`] as soon as the RPC connection terminates.
 pub fn build_rpc_server(config: GpuToolConfig) -> RpcToolServer {
     let worker_backend = config.worker_binary.as_ref().map(|binary| {
         let worker_cfg = ConfinedWorkerConfig::new(binary, &config.authorization_domain_id);
@@ -124,6 +132,10 @@ pub fn build_rpc_server(config: GpuToolConfig) -> RpcToolServer {
 
 /// Build an [`RpcToolServer`] with explicit CPU backend, optional external worker backend, and
 /// shared [`ResidentBufferStore`].
+///
+/// Sessions served on the returned server are tracked by a per-connection cleanup scope so
+/// disconnecting the RPC transport releases ONLY the sessions served by that connection via
+/// [`ResidentBufferStore::release_session`].
 pub fn build_rpc_server_with_backends(
     config: GpuToolConfig,
     cpu_backend: Arc<SafeCpuComputeBackend>,
@@ -131,18 +143,20 @@ pub fn build_rpc_server_with_backends(
     resident_store: Arc<ResidentBufferStore>,
 ) -> RpcToolServer {
     let limits = WireLimits::default();
-    let gpu_tool = Arc::new(GpuTool::with_backends(
-        config.clone(),
-        Arc::clone(&cpu_backend),
-        worker_backend.clone(),
-        Arc::clone(&resident_store),
-    ));
-    let kernel_tool = Arc::new(GpuKernelTool::with_backends(
-        config,
-        cpu_backend,
-        worker_backend,
-        resident_store,
-    ));
+    let scope = Arc::new(ConnectionSessionScope::new(Arc::clone(&resident_store)));
+    let gpu_tool = Arc::new(
+        GpuTool::with_backends(
+            config.clone(),
+            Arc::clone(&cpu_backend),
+            worker_backend.clone(),
+            Arc::clone(&resident_store),
+        )
+        .with_connection_scope(Arc::clone(&scope)),
+    );
+    let kernel_tool = Arc::new(
+        GpuKernelTool::with_backends(config, cpu_backend, worker_backend, resident_store)
+            .with_connection_scope(scope),
+    );
 
     RpcToolServer::new(handshake_info(&limits))
         .with_limits(limits)
@@ -150,11 +164,77 @@ pub fn build_rpc_server_with_backends(
         .with_tool(kernel_tool)
 }
 
+/// Serve [`GpuTool`] and [`GpuKernelTool`] over an arbitrary full-duplex RPC transport, releasing
+/// all session resident buffers via [`ResidentBufferStore::release_session`] and shutting down any
+/// external confined worker upon disconnect.
+pub async fn serve_tool_io<R, W>(
+    config: GpuToolConfig,
+    reader: R,
+    writer: W,
+    connection_epoch: ConnectionEpoch,
+) -> Result<(), SdkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let worker = config.worker_binary.as_ref().map(|binary| {
+        let worker_cfg = ConfinedWorkerConfig::new(binary, &config.authorization_domain_id);
+        Arc::new(ConfinedComputeWorker::from_config(worker_cfg))
+    });
+    let worker_port = worker
+        .as_ref()
+        .map(|concrete| Arc::clone(concrete) as Arc<dyn ComputeBackendPort>);
+    let store = Arc::new(ResidentBufferStore::new());
+    let outcome = serve_tool_io_with_backends(
+        config,
+        Arc::new(SafeCpuComputeBackend::new()),
+        worker_port,
+        store,
+        reader,
+        writer,
+        connection_epoch,
+    )
+    .await;
+    if let Some(confined_worker) = worker {
+        confined_worker.shutdown().await;
+    }
+    outcome
+}
+
+/// Serve [`GpuTool`] and [`GpuKernelTool`] over an arbitrary full-duplex RPC transport with
+/// explicit backends and a caller-supplied [`ResidentBufferStore`], automatically releasing every
+/// session served on this connection via [`ResidentBufferStore::release_session`] when the
+/// connection disconnects or is dropped.
+pub async fn serve_tool_io_with_backends<R, W>(
+    config: GpuToolConfig,
+    cpu_backend: Arc<SafeCpuComputeBackend>,
+    worker_backend: Option<Arc<dyn ComputeBackendPort>>,
+    resident_store: Arc<ResidentBufferStore>,
+    reader: R,
+    writer: W,
+    connection_epoch: ConnectionEpoch,
+) -> Result<(), SdkError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let server =
+        build_rpc_server_with_backends(config, cpu_backend, worker_backend, resident_store);
+    server.serve(reader, writer, connection_epoch).await
+}
+
 /// Serve [`GpuTool`] and [`GpuKernelTool`] over confined Protobuf stdio RPC for
-/// `connection_epoch`.
+/// `connection_epoch`, cleaning up all session resident buffers and confined workers on
+/// disconnect.
 pub async fn serve_tool_stdio(
     config: GpuToolConfig,
     connection_epoch: ConnectionEpoch,
 ) -> Result<(), SdkError> {
-    build_rpc_server(config).serve_stdio(connection_epoch).await
+    serve_tool_io(
+        config,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        connection_epoch,
+    )
+    .await
 }

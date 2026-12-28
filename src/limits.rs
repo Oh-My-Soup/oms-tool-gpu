@@ -8,6 +8,7 @@ mod numeric;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::numeric::assert_all_finite_with_check;
 pub use self::numeric::{assert_all_finite, exact_usize_to_f32, narrow_f64_to_finite_f32};
 use crate::error::GpuError;
 
@@ -119,6 +120,19 @@ pub const DEFAULT_MAX_WORKER_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Hard upper ceiling on NDJSON frame size for confined worker IPC (32 MiB).
 pub const HARD_MAX_WORKER_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
+/// Minimum allowed serialized RPC tool response budget in bytes (4 KiB).
+pub const MIN_RESPONSE_BYTES: usize = 4 * 1024;
+/// Default maximum serialized RPC tool response budget in bytes (512 KiB), leaving >= 512 KiB
+/// headroom inside the 1 MiB default OMS wire frame limit.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 512 * 1024;
+/// Hard upper ceiling on serialized RPC tool response budget in bytes (768 KiB), strictly below
+/// the 1 MiB default OMS wire frame limit.
+pub const HARD_MAX_RESPONSE_BYTES: usize = 768 * 1024;
+
+const fn default_max_response_bytes() -> usize {
+    DEFAULT_MAX_RESPONSE_BYTES
+}
+
 /// Minimum allowed execution timeout in milliseconds.
 pub const MIN_TIMEOUT_MS: u64 = 100;
 /// Default execution timeout in milliseconds (30 s).
@@ -172,6 +186,10 @@ pub struct ComputeLimits {
     pub max_output_preview_elements: usize,
     /// Maximum frame size in bytes exchanged with a confined external worker.
     pub max_worker_frame_bytes: usize,
+    /// Maximum serialized byte budget for a single RPC `ToolOutput` payload (strictly below the
+    /// 1 MiB OMS wire frame limit).
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
     /// Maximum wall-clock execution deadline in milliseconds.
     pub timeout_ms: u64,
 }
@@ -200,6 +218,7 @@ impl Default for ComputeLimits {
             max_total_resident_bytes: DEFAULT_MAX_TOTAL_RESIDENT_BYTES,
             max_output_preview_elements: DEFAULT_MAX_OUTPUT_PREVIEW_ELEMENTS,
             max_worker_frame_bytes: DEFAULT_MAX_WORKER_FRAME_BYTES,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             timeout_ms: DEFAULT_TIMEOUT_MS,
         }
     }
@@ -375,6 +394,15 @@ impl ComputeLimits {
             "max_worker_frame_bytes",
             self.max_worker_frame_bytes,
             HARD_MAX_WORKER_FRAME_BYTES,
+        )?;
+        let resp_u64 = u64::try_from(self.max_response_bytes).map_err(|_| {
+            GpuError::LimitExceeded("`max_response_bytes` overflows u64".to_owned())
+        })?;
+        check_u64_bound(
+            "max_response_bytes",
+            resp_u64,
+            u64::try_from(MIN_RESPONSE_BYTES).unwrap_or(4_096),
+            u64::try_from(HARD_MAX_RESPONSE_BYTES).unwrap_or(768 * 1024),
         )?;
         check_u64_bound(
             "timeout_ms",
@@ -580,6 +608,39 @@ impl ComputeLimits {
             )));
         }
         Ok(estimated_ops)
+    }
+
+    /// Pre-allocation validation for `stats`: checks input bounds, accounts for the working copy
+    /// required by median selection, and charges conservative `O(n log2 n)` sort/selection cost
+    /// against `max_step_budget`.
+    pub fn checked_stats_steps(&self, len: usize) -> Result<u64, GpuError> {
+        let bytes = self.checked_element_bytes(len)?;
+        let _working_bytes = bytes.checked_mul(2).ok_or_else(|| {
+            GpuError::LimitExceeded(format!(
+                "stats working buffer byte footprint for {len} elements overflows u64"
+            ))
+        })?;
+        let len_u64 = u64::try_from(len)
+            .map_err(|_| GpuError::LimitExceeded("stats length overflows u64".to_owned()))?;
+        let log2_ceil: u64 = if len <= 1 {
+            0
+        } else {
+            u64::from(len.saturating_sub(1).ilog2().saturating_add(1))
+        };
+        // 1 Welford pass + 1 working copy + O(n log2 n) median heapify/selection work.
+        let per_elem = log2_ceil.checked_add(2).ok_or_else(|| {
+            GpuError::LimitExceeded("stats step multiplier overflows u64".to_owned())
+        })?;
+        let estimated_steps = len_u64
+            .checked_mul(per_elem)
+            .ok_or_else(|| GpuError::LimitExceeded("stats step budget overflows u64".to_owned()))?;
+        let budget_cap = self.max_step_budget.min(HARD_MAX_STEP_BUDGET);
+        if estimated_steps > budget_cap {
+            return Err(GpuError::LimitExceeded(format!(
+                "stats estimated steps ({estimated_steps}) exceed max_step_budget ({budget_cap})"
+            )));
+        }
+        Ok(estimated_steps)
     }
 
     /// Pre-allocation validation for a `gpu_kernel` workgroup dispatch, iteration count, and step

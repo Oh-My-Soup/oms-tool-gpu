@@ -207,6 +207,35 @@ pub trait ComputeBackendPort: Send + Sync {
         allow_custom_kernels: bool,
     ) -> Result<GpuDeviceInfo, GpuError>;
 
+    /// Initialize or probe the backend with cooperative cancellation propagation.
+    async fn warm_with_cancel(
+        &self,
+        limits: &ComputeLimits,
+        resident_bytes: u64,
+        resident_count: usize,
+        allow_custom_kernels: bool,
+        cancel: &CancelSignal,
+    ) -> Result<GpuDeviceInfo, GpuError> {
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(
+                "backend warm cancelled before dispatch".to_owned(),
+            ));
+        }
+        self.warm(limits, resident_bytes, resident_count, allow_custom_kernels)
+            .await
+    }
+
+    /// Returns `true` when this backend enforces `limits.timeout_ms` internally and performs
+    /// bounded teardown on timeout/cancellation, so tool callers should grant teardown headroom on
+    /// outer safety-net timeouts instead of dropping the backend future at the exact same instant.
+    fn manages_internal_deadline(&self) -> bool {
+        false
+    }
+
+    /// Await any pending backend teardown (such as reaping a killed worker process tree) after an
+    /// outer timeout or interrupt.
+    async fn cleanup_after_interrupt(&self) {}
+
     /// Execute a bounded compute operation subject to `limits` and cooperative `cancel`.
     async fn execute_op(
         &self,

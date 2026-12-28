@@ -67,6 +67,15 @@ where
             limits.max_resident_bytes_per_session = val
                 .parse::<u64>()
                 .map_err(|err| format!("invalid --max-resident-bytes `{val}`: {err}"))?;
+        } else if arg == "--max-response-bytes" {
+            let val = next_flag_value(&mut iter, "--max-response-bytes")?;
+            limits.max_response_bytes = val
+                .parse::<usize>()
+                .map_err(|err| format!("invalid --max-response-bytes `{val}`: {err}"))?;
+        } else if let Some(val) = arg.strip_prefix("--max-response-bytes=") {
+            limits.max_response_bytes = val
+                .parse::<usize>()
+                .map_err(|err| format!("invalid --max-response-bytes `{val}`: {err}"))?;
         } else if arg == "--timeout-ms" {
             let val = next_flag_value(&mut iter, "--timeout-ms")?;
             limits.timeout_ms = val
@@ -140,6 +149,7 @@ mod tests {
             "--max-elements",
             "4096",
             "--max-resident-bytes=65536",
+            "--max-response-bytes=8192",
             "--timeout-ms=5000",
             "--disable-kernels",
         ]))
@@ -147,6 +157,7 @@ mod tests {
         assert_eq!(custom.connection_epoch, ConnectionEpoch::new(3));
         assert_eq!(custom.config.limits.max_elements, 4096);
         assert_eq!(custom.config.limits.max_resident_bytes_per_session, 65_536);
+        assert_eq!(custom.config.limits.max_response_bytes, 8_192);
         assert_eq!(custom.config.limits.timeout_ms, 5_000);
         assert!(!custom.config.allow_custom_kernels);
     }
@@ -155,6 +166,7 @@ mod tests {
     fn cli_parser_rejects_unknown_flags_and_out_of_range_limits() {
         assert!(parse_cli_args(to_args(&["oms-tool-gpu", "--bogus"])).is_err());
         assert!(parse_cli_args(to_args(&["oms-tool-gpu", "--max-elements", "0"])).is_err());
+        assert!(parse_cli_args(to_args(&["oms-tool-gpu", "--max-response-bytes", "512"])).is_err());
         assert!(parse_cli_args(to_args(&["oms-tool-gpu", "--timeout-ms", "10"])).is_err());
         assert!(parse_cli_args(to_args(&["oms-tool-gpu", "--connection-epoch", "0"])).is_err());
     }

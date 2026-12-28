@@ -7,7 +7,10 @@
 mod ops;
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -22,7 +25,7 @@ use crate::{
     },
     error::GpuError,
     expression::{CompiledExpression, ElementEvalContext},
-    limits::{ComputeLimits, assert_all_finite, narrow_f64_to_finite_f32},
+    limits::{ComputeLimits, assert_all_finite_with_check, narrow_f64_to_finite_f32},
     types::{
         BackendState, BinaryOp, ComputeBackendKind, GpuDeviceInfo, ReduceOp, SimilarityOp,
         VectorStats,
@@ -36,17 +39,29 @@ pub const SAFE_CPU_DEVICE_NAME: &str = "safe-cpu-f32";
 /// responsive.
 pub(super) const CANCEL_CHECK_STRIDE: usize = 4_096;
 
-/// Shared per-call execution limits, cancellation signal, and deadline passed to CPU kernels.
+/// Flips an atomic cancellation flag on [`Drop`] so an aborted or timed-out async caller never
+/// leaves a `spawn_blocking` CPU task consuming CPU indefinitely.
+struct AbortOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Shared per-call execution limits, cancellation signal, drop-abort flag, and deadline passed to
+/// CPU kernels.
 #[derive(Clone, Copy)]
 pub(super) struct CpuExecContext<'ctx> {
     pub(super) limits: &'ctx ComputeLimits,
     pub(super) cancel: &'ctx CancelSignal,
+    pub(super) aborted: Option<&'ctx AtomicBool>,
     pub(super) deadline: Option<Instant>,
 }
 
 impl CpuExecContext<'_> {
     pub(super) fn check_budget(self) -> Result<(), GpuError> {
-        check_cancelled_or_timed_out(self.cancel, self.deadline)
+        check_cancelled_or_timed_out(self.cancel, self.aborted, self.deadline)
     }
 }
 
@@ -71,7 +86,7 @@ impl SafeCpuComputeBackend {
         cancel: &CancelSignal,
     ) -> Result<ComputeOpOutput, GpuError> {
         self.warmed.store(true, Ordering::Relaxed);
-        execute_op_with_limits(request, limits, cancel)
+        execute_op_with_limits(request, limits, cancel, None)
     }
 
     /// Execute a validated multi-stage kernel pipeline synchronously.
@@ -82,7 +97,7 @@ impl SafeCpuComputeBackend {
         cancel: &CancelSignal,
     ) -> Result<KernelOpOutput, GpuError> {
         self.warmed.store(true, Ordering::Relaxed);
-        execute_kernel_with_limits(request, limits, cancel)
+        execute_kernel_with_limits(request, limits, cancel, None)
     }
 }
 
@@ -90,26 +105,24 @@ fn execute_op_with_limits(
     request: &ComputeOpRequest,
     limits: &ComputeLimits,
     cancel: &CancelSignal,
+    aborted: Option<&AtomicBool>,
 ) -> Result<ComputeOpOutput, GpuError> {
     limits.validate()?;
     let deadline = Instant::now().checked_add(Duration::from_millis(limits.timeout_ms));
-    check_cancelled_or_timed_out(cancel, deadline)?;
+    check_cancelled_or_timed_out(cancel, aborted, deadline)?;
 
     let exec_ctx = CpuExecContext {
         limits,
         cancel,
+        aborted,
         deadline,
     };
     match request {
-        ComputeOpRequest::Binary { op, lhs, rhs } => {
-            execute_binary(*op, lhs, rhs, limits, cancel, deadline)
-        }
-        ComputeOpRequest::Reduce { op, input } => {
-            execute_reduce(*op, input, limits, cancel, deadline)
-        }
-        ComputeOpRequest::Stats { input } => execute_stats(input, limits, cancel, deadline),
+        ComputeOpRequest::Binary { op, lhs, rhs } => execute_binary(*op, lhs, rhs, exec_ctx),
+        ComputeOpRequest::Reduce { op, input } => execute_reduce(*op, input, exec_ctx),
+        ComputeOpRequest::Stats { input } => execute_stats(input, exec_ctx),
         ComputeOpRequest::Similarity { op, rows, query } => {
-            execute_similarity(*op, rows, query, limits, cancel, deadline)
+            execute_similarity(*op, rows, query, exec_ctx)
         }
         ComputeOpRequest::Matmul {
             lhs,
@@ -141,10 +154,11 @@ fn execute_kernel_with_limits(
     request: &KernelOpRequest,
     limits: &ComputeLimits,
     cancel: &CancelSignal,
+    aborted: Option<&AtomicBool>,
 ) -> Result<KernelOpOutput, GpuError> {
     limits.validate()?;
     let deadline = Instant::now().checked_add(Duration::from_millis(limits.timeout_ms));
-    check_cancelled_or_timed_out(cancel, deadline)?;
+    check_cancelled_or_timed_out(cancel, aborted, deadline)?;
 
     if request.stages.is_empty() {
         return Err(GpuError::InvalidArgument(
@@ -160,7 +174,9 @@ fn execute_kernel_with_limits(
     }
 
     let _lhs_bytes = limits.checked_element_bytes(request.lhs.len())?;
-    assert_all_finite(&request.lhs, "a")?;
+    assert_all_finite_with_check(&request.lhs, "a", CANCEL_CHECK_STRIDE, || {
+        check_cancelled_or_timed_out(cancel, aborted, deadline)
+    })?;
     if let Some(ref rhs) = request.rhs {
         let _rhs_bytes = limits.checked_element_bytes(rhs.len())?;
         if rhs.len() != request.lhs.len() {
@@ -170,12 +186,15 @@ fn execute_kernel_with_limits(
                 request.lhs.len()
             )));
         }
-        assert_all_finite(rhs, "b")?;
+        assert_all_finite_with_check(rhs, "b", CANCEL_CHECK_STRIDE, || {
+            check_cancelled_or_timed_out(cancel, aborted, deadline)
+        })?;
     }
 
     let mut compiled = Vec::with_capacity(request.stages.len());
     let mut total_nodes: usize = 0;
     for stage_src in &request.stages {
+        check_cancelled_or_timed_out(cancel, aborted, deadline)?;
         let expr = CompiledExpression::compile(stage_src, limits)?;
         total_nodes = total_nodes.checked_add(expr.node_count()).ok_or_else(|| {
             GpuError::LimitExceeded("pipeline AST node count overflows usize".to_owned())
@@ -199,12 +218,12 @@ fn execute_kernel_with_limits(
     let mut steps_executed: u64 = 0;
 
     for iter_idx in 0..validated.iterations {
-        check_cancelled_or_timed_out(cancel, deadline)?;
+        check_cancelled_or_timed_out(cancel, aborted, deadline)?;
         for expr in &compiled {
             let stage_cost = u64::try_from(expr.node_count()).unwrap_or(1);
             for (elem_idx, dst) in scratch.iter_mut().enumerate() {
                 if elem_idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-                    check_cancelled_or_timed_out(cancel, deadline)?;
+                    check_cancelled_or_timed_out(cancel, aborted, deadline)?;
                 }
                 let val_x = current.get(elem_idx).copied().ok_or_else(|| {
                     GpuError::InvalidArgument("kernel buffer index out of range".to_owned())
@@ -234,7 +253,9 @@ fn execute_kernel_with_limits(
         }
     }
 
-    assert_all_finite(&current, "kernel_output")?;
+    assert_all_finite_with_check(&current, "kernel_output", CANCEL_CHECK_STRIDE, || {
+        check_cancelled_or_timed_out(cancel, aborted, deadline)
+    })?;
 
     Ok(KernelOpOutput {
         device_name: SAFE_CPU_DEVICE_NAME.to_owned(),
@@ -288,6 +309,10 @@ impl ComputeBackendPort for SafeCpuComputeBackend {
         Ok(self.device_info(limits, resident_bytes, resident_count, allow_custom_kernels))
     }
 
+    fn manages_internal_deadline(&self) -> bool {
+        true
+    }
+
     async fn execute_op(
         &self,
         request: ComputeOpRequest,
@@ -303,8 +328,10 @@ impl ComputeBackendPort for SafeCpuComputeBackend {
         self.warmed.store(true, Ordering::Relaxed);
         let limits_owned = limits.clone();
         let cancel_owned = cancel.clone();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let _abort_guard = AbortOnDrop(Arc::clone(&aborted));
         tokio::task::spawn_blocking(move || {
-            execute_op_with_limits(&request, &limits_owned, &cancel_owned)
+            execute_op_with_limits(&request, &limits_owned, &cancel_owned, Some(&aborted))
         })
         .await
         .map_err(|err| GpuError::Io(format!("cpu compute blocking task failed: {err}")))?
@@ -325,8 +352,10 @@ impl ComputeBackendPort for SafeCpuComputeBackend {
         self.warmed.store(true, Ordering::Relaxed);
         let limits_owned = limits.clone();
         let cancel_owned = cancel.clone();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let _abort_guard = AbortOnDrop(Arc::clone(&aborted));
         tokio::task::spawn_blocking(move || {
-            execute_kernel_with_limits(&request, &limits_owned, &cancel_owned)
+            execute_kernel_with_limits(&request, &limits_owned, &cancel_owned, Some(&aborted))
         })
         .await
         .map_err(|err| GpuError::Io(format!("cpu kernel blocking task failed: {err}")))?
@@ -335,9 +364,10 @@ impl ComputeBackendPort for SafeCpuComputeBackend {
 
 pub(super) fn check_cancelled_or_timed_out(
     cancel: &CancelSignal,
+    aborted: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> Result<(), GpuError> {
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || aborted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(GpuError::Cancelled(
             "compute operation cancelled".to_owned(),
         ));
@@ -367,12 +397,10 @@ fn execute_binary(
     op: BinaryOp,
     lhs: &[f32],
     rhs: &[f32],
-    limits: &ComputeLimits,
-    cancel: &CancelSignal,
-    deadline: Option<Instant>,
+    exec_ctx: CpuExecContext<'_>,
 ) -> Result<ComputeOpOutput, GpuError> {
-    let _lhs_bytes = limits.checked_element_bytes(lhs.len())?;
-    let _rhs_bytes = limits.checked_element_bytes(rhs.len())?;
+    let _lhs_bytes = exec_ctx.limits.checked_element_bytes(lhs.len())?;
+    let _rhs_bytes = exec_ctx.limits.checked_element_bytes(rhs.len())?;
     if lhs.len() != rhs.len() {
         return Err(GpuError::InvalidArgument(format!(
             "binary op requires equal vector lengths: a.len()={}, b.len()={}",
@@ -380,14 +408,14 @@ fn execute_binary(
             rhs.len()
         )));
     }
-    assert_all_finite(lhs, "a")?;
-    assert_all_finite(rhs, "b")?;
+    assert_all_finite_with_check(lhs, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
+    assert_all_finite_with_check(rhs, "b", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
 
     let steps = u64::try_from(lhs.len()).unwrap_or(u64::MAX);
-    if steps > limits.max_step_budget {
+    if steps > exec_ctx.limits.max_step_budget {
         return Err(GpuError::LimitExceeded(format!(
             "operation step count ({steps}) exceeds max_step_budget ({})",
-            limits.max_step_budget
+            exec_ctx.limits.max_step_budget
         )));
     }
 
@@ -395,7 +423,7 @@ fn execute_binary(
         let mut acc = 0.0_f64;
         for (idx, (lv, rv)) in lhs.iter().zip(rhs.iter()).enumerate() {
             if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-                check_cancelled_or_timed_out(cancel, deadline)?;
+                exec_ctx.check_budget()?;
             }
             acc += f64::from(*lv) * f64::from(*rv);
         }
@@ -406,7 +434,7 @@ fn execute_binary(
     let mut out = Vec::with_capacity(lhs.len());
     for (idx, (lv, rv)) in lhs.iter().zip(rhs.iter()).enumerate() {
         if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-            check_cancelled_or_timed_out(cancel, deadline)?;
+            exec_ctx.check_budget()?;
         }
         let val = match op {
             BinaryOp::Add => *lv + *rv,
@@ -436,17 +464,15 @@ fn execute_binary(
 fn execute_reduce(
     op: ReduceOp,
     input: &[f32],
-    limits: &ComputeLimits,
-    cancel: &CancelSignal,
-    deadline: Option<Instant>,
+    exec_ctx: CpuExecContext<'_>,
 ) -> Result<ComputeOpOutput, GpuError> {
-    let _bytes = limits.checked_element_bytes(input.len())?;
-    assert_all_finite(input, "a")?;
+    let _bytes = exec_ctx.limits.checked_element_bytes(input.len())?;
+    assert_all_finite_with_check(input, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
     let steps = u64::try_from(input.len()).unwrap_or(u64::MAX);
-    if steps > limits.max_step_budget {
+    if steps > exec_ctx.limits.max_step_budget {
         return Err(GpuError::LimitExceeded(format!(
             "reduce step count ({steps}) exceeds max_step_budget ({})",
-            limits.max_step_budget
+            exec_ctx.limits.max_step_budget
         )));
     }
 
@@ -455,7 +481,7 @@ fn execute_reduce(
             let mut sum = 0.0_f64;
             for (idx, val) in input.iter().enumerate() {
                 if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-                    check_cancelled_or_timed_out(cancel, deadline)?;
+                    exec_ctx.check_budget()?;
                 }
                 sum += f64::from(*val);
             }
@@ -465,7 +491,7 @@ fn execute_reduce(
             let mut sum = 0.0_f64;
             for (idx, val) in input.iter().enumerate() {
                 if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-                    check_cancelled_or_timed_out(cancel, deadline)?;
+                    exec_ctx.check_budget()?;
                 }
                 sum += f64::from(*val);
             }
@@ -480,7 +506,7 @@ fn execute_reduce(
             })?;
             for (idx, val) in input.iter().enumerate().skip(1) {
                 if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-                    check_cancelled_or_timed_out(cancel, deadline)?;
+                    exec_ctx.check_budget()?;
                 }
                 if *val < best {
                     best = *val;
@@ -494,7 +520,7 @@ fn execute_reduce(
             })?;
             for (idx, val) in input.iter().enumerate().skip(1) {
                 if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-                    check_cancelled_or_timed_out(cancel, deadline)?;
+                    exec_ctx.check_budget()?;
                 }
                 if *val > best {
                     best = *val;
@@ -506,7 +532,7 @@ fn execute_reduce(
             let mut sum_sq = 0.0_f64;
             for (idx, val) in input.iter().enumerate() {
                 if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-                    check_cancelled_or_timed_out(cancel, deadline)?;
+                    exec_ctx.check_budget()?;
                 }
                 let fv = f64::from(*val);
                 sum_sq += fv * fv;
@@ -518,22 +544,98 @@ fn execute_reduce(
     Ok(cpu_output(vec![result], steps))
 }
 
-fn execute_stats(
-    input: &[f32],
-    limits: &ComputeLimits,
-    cancel: &CancelSignal,
-    deadline: Option<Instant>,
-) -> Result<ComputeOpOutput, GpuError> {
-    let _bytes = limits.checked_element_bytes(input.len())?;
-    let count = input.len();
-    let steps = u64::try_from(count).unwrap_or(u64::MAX);
-    if steps > limits.max_step_budget {
-        return Err(GpuError::LimitExceeded(format!(
-            "stats step count ({steps}) exceeds max_step_budget ({})",
-            limits.max_step_budget
-        )));
+fn sift_down_max_heap<F>(
+    buf: &mut [f32],
+    mut root: usize,
+    end: usize,
+    ops_since_check: &mut usize,
+    check_budget: &mut F,
+) -> Result<(), GpuError>
+where
+    F: FnMut() -> Result<(), GpuError>,
+{
+    loop {
+        *ops_since_check = ops_since_check.saturating_add(1);
+        if *ops_since_check >= CANCEL_CHECK_STRIDE {
+            check_budget()?;
+            *ops_since_check = 0;
+        }
+        let Some(left) = root.checked_mul(2).and_then(|dbl| dbl.checked_add(1)) else {
+            return Ok(());
+        };
+        if left >= end {
+            return Ok(());
+        }
+        let mut swap_idx = root;
+        let Some(&root_val) = buf.get(root) else {
+            return Ok(());
+        };
+        let mut best_val = root_val;
+        if let Some(&left_val) = buf.get(left) {
+            if left_val.total_cmp(&best_val).is_gt() {
+                swap_idx = left;
+                best_val = left_val;
+            }
+        }
+        if let Some(right) = left.checked_add(1) {
+            if right < end {
+                if let Some(&right_val) = buf.get(right) {
+                    if right_val.total_cmp(&best_val).is_gt() {
+                        swap_idx = right;
+                    }
+                }
+            }
+        }
+        if swap_idx == root {
+            return Ok(());
+        }
+        buf.swap(root, swap_idx);
+        root = swap_idx;
     }
-    assert_all_finite(input, "a")?;
+}
+
+fn select_median_heapsort<F>(working: &mut [f32], check_budget: &mut F) -> Result<f64, GpuError>
+where
+    F: FnMut() -> Result<(), GpuError>,
+{
+    let count = working.len();
+    if count == 0 {
+        return Err(GpuError::InvalidArgument(
+            "stats requires non-empty input".to_owned(),
+        ));
+    }
+    if count == 1 {
+        return Ok(f64::from(working.first().copied().unwrap_or(0.0)));
+    }
+
+    let mut ops_since_check: usize = 0;
+    let first_parent = count.checked_div(2).unwrap_or(0);
+    for start in (0..first_parent).rev() {
+        sift_down_max_heap(working, start, count, &mut ops_since_check, check_budget)?;
+    }
+
+    let mid = count.checked_div(2).unwrap_or(0);
+    let stop_after = mid.saturating_add(1);
+    for end in (stop_after..count).rev() {
+        working.swap(0, end);
+        sift_down_max_heap(working, 0, end, &mut ops_since_check, check_budget)?;
+    }
+
+    let high = f64::from(working.first().copied().unwrap_or(0.0));
+    if count.checked_rem(2) == Some(1) {
+        Ok(high)
+    } else {
+        working.swap(0, mid);
+        sift_down_max_heap(working, 0, mid, &mut ops_since_check, check_budget)?;
+        let low = f64::from(working.first().copied().unwrap_or(0.0));
+        Ok(f64::midpoint(low, high))
+    }
+}
+
+fn execute_stats(input: &[f32], exec_ctx: CpuExecContext<'_>) -> Result<ComputeOpOutput, GpuError> {
+    let count = input.len();
+    let estimated_steps = exec_ctx.limits.checked_stats_steps(count)?;
+    assert_all_finite_with_check(input, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
     let count_u32 = u32::try_from(count)
         .map_err(|_| GpuError::LimitExceeded("stats input length exceeds u32".to_owned()))?;
 
@@ -549,7 +651,7 @@ fn execute_stats(
 
     for (idx, val) in input.iter().enumerate() {
         if idx.checked_rem(CANCEL_CHECK_STRIDE) == Some(0) {
-            check_cancelled_or_timed_out(cancel, deadline)?;
+            exec_ctx.check_budget()?;
         }
         let fv = f64::from(*val);
         sum += fv;
@@ -568,17 +670,14 @@ fn execute_stats(
         m2_acc += delta * delta2;
     }
 
-    let mut sorted = input.to_vec();
-    sorted.sort_by(f32::total_cmp);
-    let mid = count.checked_div(2).unwrap_or(0);
-    let median_f64 = if count.checked_rem(2) == Some(1) {
-        f64::from(sorted.get(mid).copied().unwrap_or(0.0))
-    } else {
-        let lower_idx = mid.saturating_sub(1);
-        let low = f64::from(sorted.get(lower_idx).copied().unwrap_or(0.0));
-        let high = f64::from(sorted.get(mid).copied().unwrap_or(0.0));
-        f64::midpoint(low, high)
-    };
+    // Copy into working median buffer in cancellable chunks, then run worst-case O(n log n)
+    // iterative partial max-heapsort with periodic cancellation and deadline checks.
+    let mut working = Vec::with_capacity(count);
+    for chunk in input.chunks(CANCEL_CHECK_STRIDE) {
+        exec_ctx.check_budget()?;
+        working.extend_from_slice(chunk);
+    }
+    let median_f64 = select_median_heapsort(&mut working, &mut || exec_ctx.check_budget())?;
 
     let variance_f64 = (m2_acc / f64::from(count_u32)).max(0.0);
     let stats = VectorStats {
@@ -605,7 +704,7 @@ fn execute_stats(
         ],
         complex_values: None,
         stats: Some(stats),
-        steps_executed: u64::from(count_u32),
+        steps_executed: estimated_steps,
     })
 }
 
@@ -613,12 +712,10 @@ fn execute_similarity(
     op: SimilarityOp,
     rows: &[f32],
     query: &[f32],
-    limits: &ComputeLimits,
-    cancel: &CancelSignal,
-    deadline: Option<Instant>,
+    exec_ctx: CpuExecContext<'_>,
 ) -> Result<ComputeOpOutput, GpuError> {
-    let _rows_bytes = limits.checked_element_bytes(rows.len())?;
-    let _query_bytes = limits.checked_element_bytes(query.len())?;
+    let _rows_bytes = exec_ctx.limits.checked_element_bytes(rows.len())?;
+    let _query_bytes = exec_ctx.limits.checked_element_bytes(query.len())?;
     if rows.len().checked_rem(query.len()) != Some(0) {
         return Err(GpuError::InvalidArgument(format!(
             "similarity requires `a.len()` ({}) to be a multiple of `b.len()` ({})",
@@ -626,15 +723,15 @@ fn execute_similarity(
             query.len()
         )));
     }
-    assert_all_finite(rows, "a")?;
-    assert_all_finite(query, "b")?;
+    assert_all_finite_with_check(rows, "a", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
+    assert_all_finite_with_check(query, "b", CANCEL_CHECK_STRIDE, || exec_ctx.check_budget())?;
 
     let row_count = rows.len().checked_div(query.len()).unwrap_or(0);
     let steps = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-    if steps > limits.max_step_budget {
+    if steps > exec_ctx.limits.max_step_budget {
         return Err(GpuError::LimitExceeded(format!(
             "similarity step count ({steps}) exceeds max_step_budget ({})",
-            limits.max_step_budget
+            exec_ctx.limits.max_step_budget
         )));
     }
 
@@ -647,7 +744,7 @@ fn execute_similarity(
                 for (rv, qv) in row_slice.iter().zip(query.iter()) {
                     ops_since_check = ops_since_check.saturating_add(1);
                     if ops_since_check >= CANCEL_CHECK_STRIDE {
-                        check_cancelled_or_timed_out(cancel, deadline)?;
+                        exec_ctx.check_budget()?;
                         ops_since_check = 0;
                     }
                     let diff = f64::from(*rv) - f64::from(*qv);
@@ -661,7 +758,7 @@ fn execute_similarity(
             for qv in query {
                 ops_since_check = ops_since_check.saturating_add(1);
                 if ops_since_check >= CANCEL_CHECK_STRIDE {
-                    check_cancelled_or_timed_out(cancel, deadline)?;
+                    exec_ctx.check_budget()?;
                     ops_since_check = 0;
                 }
                 let fq = f64::from(*qv);
@@ -672,7 +769,7 @@ fn execute_similarity(
                 if query_norm == 0.0 {
                     ops_since_check = ops_since_check.saturating_add(1);
                     if ops_since_check >= CANCEL_CHECK_STRIDE {
-                        check_cancelled_or_timed_out(cancel, deadline)?;
+                        exec_ctx.check_budget()?;
                         ops_since_check = 0;
                     }
                     out.push(0.0);
@@ -683,7 +780,7 @@ fn execute_similarity(
                 for (rv, qv) in row_slice.iter().zip(query.iter()) {
                     ops_since_check = ops_since_check.saturating_add(1);
                     if ops_since_check >= CANCEL_CHECK_STRIDE {
-                        check_cancelled_or_timed_out(cancel, deadline)?;
+                        exec_ctx.check_budget()?;
                         ops_since_check = 0;
                     }
                     let fr = f64::from(*rv);

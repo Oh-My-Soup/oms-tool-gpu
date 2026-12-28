@@ -11,6 +11,11 @@ description = "Bounded safe GPU/compute and sandboxed kernel tools (`gpu`, `gpu_
 name = "oms-tool-gpu"
 path = "src/main.rs"
 
+[[bin]]
+name = "oms_mock_gpu_worker"
+path = "src/bin/oms_mock_gpu_worker.rs"
+doc = false
+
 [dependencies]
 async-trait = "0.1"
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }

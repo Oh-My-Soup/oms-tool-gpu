@@ -6,34 +6,32 @@
 //! bounded prior to allocation, validated for finiteness and shape, and sanitized via
 //! `oms_sdk::sanitize_terminal_text`.
 
+mod transport;
 mod validation;
 
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
-use oms_confinement::{
-    CHILD_LOCALE, ConfinedChild, ConfinementPolicy, ResourceLimits, StdioConfig, StdioMode,
-    spawn_confined_with_stdio,
-};
-use oms_platform_user::canonicalize;
 use oms_sdk::CancelSignal;
-use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader},
-    sync::Mutex,
-};
 
-pub use self::validation::{WorkerRequestFrame, WorkerResponseFrame};
 use self::validation::{
-    exchange_ndjson_frame, validate_and_normalize_kernel_request,
-    validate_and_normalize_op_request, validate_worker_complex, validate_worker_stats,
+    VALIDATION_CANCEL_STRIDE, check_worker_cancel_or_deadline,
+    validate_and_normalize_kernel_request, validate_and_normalize_op_request,
+    validate_worker_complex, validate_worker_stats,
+};
+pub use self::{
+    transport::{
+        ConfinedWorkerConfig, DEFAULT_WORKER_MAX_ADDRESS_SPACE_BYTES,
+        DEFAULT_WORKER_MAX_CPU_SECONDS, DuplexWorkerTransport, OsConfinedWorkerTransport,
+        WorkerTransport, build_worker_confinement_policy, worker_stdio_config,
+    },
+    validation::{WorkerRequestFrame, WorkerResponseFrame},
 };
 use crate::{
     backend::{
@@ -41,364 +39,53 @@ use crate::{
         supported_gpu_operations,
     },
     error::{GpuError, sanitize_diagnostic_text},
-    limits::{ComputeLimits, assert_all_finite},
+    limits::{ComputeLimits, assert_all_finite_with_check},
     types::{BackendState, ComputeBackendKind, GpuDeviceInfo},
 };
 
-/// Default virtual address space ceiling for confined external compute workers (512 MiB).
-pub const DEFAULT_WORKER_MAX_ADDRESS_SPACE_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Default CPU time limit for confined external compute workers (60 seconds).
-pub const DEFAULT_WORKER_MAX_CPU_SECONDS: u64 = 60;
-
-/// Configuration for launching a confined external compute worker subprocess.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfinedWorkerConfig {
-    /// Path to the external compute worker binary (canonicalized prior to confinement).
-    pub executable: PathBuf,
-    /// Explicit CLI arguments passed to the worker binary.
-    #[serde(default)]
-    pub args: Vec<String>,
-    /// Non-empty OMS authorization domain preventing cross-domain worker reuse.
-    pub authorization_domain_id: String,
-    /// Additional read-only filesystem paths required by the worker (e.g. driver ICD configs).
-    #[serde(default)]
-    pub read_only_paths: Vec<PathBuf>,
-    /// Maximum virtual address space (`RLIMIT_AS`) in bytes.
-    pub max_address_space_bytes: u64,
-    /// Optional CPU time limit (`RLIMIT_CPU`) in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cpu_seconds: Option<u64>,
+struct ResetColdOnDrop<'status> {
+    status: &'status std::sync::Mutex<CachedWorkerStatus>,
+    armed: bool,
 }
 
-impl ConfinedWorkerConfig {
-    /// Create a minimal confined worker configuration for `executable` in `authorization_domain_id`.
-    pub fn new(executable: impl Into<PathBuf>, authorization_domain_id: impl Into<String>) -> Self {
+impl<'status> ResetColdOnDrop<'status> {
+    fn armed(status: &'status std::sync::Mutex<CachedWorkerStatus>) -> Self {
         Self {
-            executable: executable.into(),
-            args: Vec::new(),
-            authorization_domain_id: authorization_domain_id.into(),
-            read_only_paths: Vec::new(),
-            max_address_space_bytes: DEFAULT_WORKER_MAX_ADDRESS_SPACE_BYTES,
-            max_cpu_seconds: Some(DEFAULT_WORKER_MAX_CPU_SECONDS),
+            status,
+            armed: true,
         }
     }
 
-    /// Append CLI arguments passed to the worker binary.
-    pub fn with_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
-        self.args.extend(args);
-        self
-    }
-
-    /// Add an explicitly authorized read-only path to the worker confinement policy.
-    pub fn with_read_only_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.read_only_paths.push(path.into());
-        self
-    }
-
-    /// Override `RLIMIT_AS` in bytes.
-    pub fn with_max_address_space_bytes(mut self, bytes: u64) -> Self {
-        self.max_address_space_bytes = bytes;
-        self
-    }
-
-    /// Override optional `RLIMIT_CPU` in seconds.
-    pub fn with_max_cpu_seconds(mut self, seconds: Option<u64>) -> Self {
-        self.max_cpu_seconds = seconds;
-        self
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
-/// Return the fail-safe [`StdioConfig`] used for confined external compute workers:
-/// `stdin` and `stdout` are piped for bounded NDJSON IPC while `stderr` is attached to `/dev/null`
-/// so verbose worker diagnostics can never deadlock a full 64 KiB OS pipe buffer.
-pub const fn worker_stdio_config() -> StdioConfig {
-    StdioConfig::Custom {
-        stdin: StdioMode::Piped,
-        stdout: StdioMode::Piped,
-        stderr: StdioMode::Null,
-    }
-}
-
-/// Construct and validate a fail-closed [`ConfinementPolicy`] for an external compute worker.
-///
-/// Canonicalizes the executable and any explicit read-only paths via
-/// [`oms_platform_user::canonicalize`], denies network and subprocess creation, clears the parent
-/// environment (preserving only deterministic `LANG`/`LC_ALL`), and enforces `RLIMIT_FSIZE = 0`
-/// and `RLIMIT_CORE = 0`.
-pub fn build_worker_confinement_policy(
-    config: &ConfinedWorkerConfig,
-) -> Result<ConfinementPolicy, GpuError> {
-    if config.authorization_domain_id.trim().is_empty() {
-        return Err(GpuError::InvalidArgument(
-            "confined worker authorization_domain_id must be non-empty".to_owned(),
-        ));
-    }
-    let canonical_exec = canonicalize(&config.executable).map_err(|err| {
-        GpuError::Io(format!(
-            "cannot canonicalize worker executable `{}`: {err}",
-            config.executable.display()
-        ))
-    })?;
-
-    let mut canonical_ro = Vec::with_capacity(config.read_only_paths.len());
-    for ro_path in &config.read_only_paths {
-        let resolved = canonicalize(ro_path).map_err(|err| {
-            GpuError::Io(format!(
-                "cannot canonicalize worker read-only path `{}`: {err}",
-                ro_path.display()
-            ))
-        })?;
-        canonical_ro.push(resolved);
-    }
-
-    let mut rlimits = ResourceLimits::read_only_default();
-    rlimits.max_address_space_bytes = Some(config.max_address_space_bytes);
-    rlimits.max_cpu_seconds = config.max_cpu_seconds;
-
-    let policy = ConfinementPolicy::new(canonical_exec, &config.authorization_domain_id)
-        .with_read_only_paths(canonical_ro)
-        .with_allow_network(false)
-        .with_allow_subprocess(false)
-        .with_allow_standard_devices(false)
-        .with_rlimits(rlimits)
-        .with_env("LANG", CHILD_LOCALE)
-        .with_env("LC_ALL", CHILD_LOCALE);
-
-    policy.validate()?;
-    Ok(policy)
-}
-
-/// Pluggable transport abstraction for [`ConfinedComputeWorker`].
-#[async_trait]
-pub trait WorkerTransport: Send + Sync {
-    /// Exchange one bounded NDJSON request/response round-trip with the worker.
-    async fn round_trip(
-        &self,
-        frame: &WorkerRequestFrame,
-        max_frame_bytes: usize,
-        timeout: Duration,
-        cancel: &CancelSignal,
-    ) -> Result<WorkerResponseFrame, GpuError>;
-
-    /// Terminate any active worker process or stream cleanly.
-    async fn shutdown(&self);
-}
-
-struct DuplexInner<R, W> {
-    reader: BufReader<R>,
-    writer: W,
-}
-
-/// Deterministic in-memory / async stream [`WorkerTransport`] for confined worker tests and
-/// custom stream pipes.
-pub struct DuplexWorkerTransport<R, W> {
-    io: Mutex<Option<DuplexInner<R, W>>>,
-}
-
-impl<R, W> std::fmt::Debug for DuplexWorkerTransport<R, W> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DuplexWorkerTransport")
-            .finish_non_exhaustive()
-    }
-}
-
-impl<R, W> DuplexWorkerTransport<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    /// Wrap paired async reader/writer streams as a [`WorkerTransport`].
-    pub fn new(reader: R, writer: W) -> Self {
-        Self {
-            io: Mutex::new(Some(DuplexInner {
-                reader: BufReader::new(reader),
-                writer,
-            })),
+impl Drop for ResetColdOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.state = BackendState::Cold;
         }
     }
 }
 
-#[async_trait]
-impl<R, W> WorkerTransport for DuplexWorkerTransport<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    async fn round_trip(
-        &self,
-        frame: &WorkerRequestFrame,
-        max_frame_bytes: usize,
-        timeout: Duration,
-        cancel: &CancelSignal,
-    ) -> Result<WorkerResponseFrame, GpuError> {
-        if cancel.is_cancelled() {
-            return Err(GpuError::Cancelled(
-                "worker request cancelled before dispatch".to_owned(),
-            ));
-        }
-
-        let mut guard = self.io.lock().await;
-        let Some(inner) = guard.as_mut() else {
-            return Err(GpuError::TransportClosed(
-                "worker transport has been shut down".to_owned(),
-            ));
-        };
-
-        let mut cancel_watch = cancel.clone();
-        let outcome = tokio::select! {
-            biased;
-            () = cancel_watch.cancelled() => {
-                Err(GpuError::Cancelled("worker request cancelled".to_owned()))
-            }
-            timed = tokio::time::timeout(
-                timeout,
-                exchange_ndjson_frame(&mut inner.writer, &mut inner.reader, frame, max_frame_bytes),
-            ) => {
-                match timed {
-                    Ok(res) => res,
-                    Err(_) => Err(GpuError::TimedOut(format!(
-                        "confined worker request timed out after {} ms",
-                        timeout.as_millis()
-                    ))),
-                }
-            }
-        };
-
-        if outcome.is_err() {
-            *guard = None;
-        }
-        outcome
-    }
-
-    async fn shutdown(&self) {
-        let mut guard = self.io.lock().await;
-        *guard = None;
-    }
-}
-
-struct LiveConfinedProcess {
-    child: ConfinedChild,
-    stdin: tokio::process::ChildStdin,
-    stdout: BufReader<tokio::process::ChildStdout>,
-}
-
-impl LiveConfinedProcess {
-    async fn kill_and_cleanup(mut self) {
-        drop(self.child.kill_tree().await);
-    }
-}
-
-/// Production [`WorkerTransport`] that spawns an external compute worker under
-/// [`oms_confinement::spawn_confined_with_stdio`].
-pub struct OsConfinedWorkerTransport {
-    config: ConfinedWorkerConfig,
-    live: Mutex<Option<LiveConfinedProcess>>,
-}
-
-impl std::fmt::Debug for OsConfinedWorkerTransport {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("OsConfinedWorkerTransport")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
-
-impl OsConfinedWorkerTransport {
-    /// Construct a lazy OS-confined worker transport. The subprocess is spawned on first use.
-    pub fn new(config: ConfinedWorkerConfig) -> Self {
-        Self {
-            config,
-            live: Mutex::new(None),
-        }
-    }
-
-    async fn spawn_live(&self) -> Result<LiveConfinedProcess, GpuError> {
-        let policy = build_worker_confinement_policy(&self.config)?;
-        let mut child =
-            spawn_confined_with_stdio(&policy, &self.config.args, worker_stdio_config())?;
-        let Some(stdin) = child.take_stdin() else {
-            drop(child.kill_tree().await);
-            return Err(GpuError::Io(
-                "confined compute worker missing piped stdin".to_owned(),
-            ));
-        };
-        let Some(stdout_pipe) = child.take_stdout() else {
-            drop(child.kill_tree().await);
-            return Err(GpuError::Io(
-                "confined compute worker missing piped stdout".to_owned(),
-            ));
-        };
-
-        Ok(LiveConfinedProcess {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout_pipe),
-        })
-    }
-}
-
-#[async_trait]
-impl WorkerTransport for OsConfinedWorkerTransport {
-    async fn round_trip(
-        &self,
-        frame: &WorkerRequestFrame,
-        max_frame_bytes: usize,
-        timeout: Duration,
-        cancel: &CancelSignal,
-    ) -> Result<WorkerResponseFrame, GpuError> {
-        if cancel.is_cancelled() {
-            return Err(GpuError::Cancelled(
-                "confined worker request cancelled".to_owned(),
-            ));
-        }
-
-        let mut guard = self.live.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.spawn_live().await?);
-        }
-
-        let Some(process) = guard.as_mut() else {
-            return Err(GpuError::BackendUnavailable(
-                "confined worker failed to start".to_owned(),
-            ));
-        };
-
-        let mut cancel_watch = cancel.clone();
-        let outcome = tokio::select! {
-            biased;
-            () = cancel_watch.cancelled() => {
-                Err(GpuError::Cancelled("confined worker request cancelled".to_owned()))
-            }
-            timed = tokio::time::timeout(
-                timeout,
-                exchange_ndjson_frame(&mut process.stdin, &mut process.stdout, frame, max_frame_bytes),
-            ) => {
-                match timed {
-                    Ok(res) => res,
-                    Err(_) => Err(GpuError::TimedOut(format!(
-                        "confined compute worker timed out after {} ms",
-                        timeout.as_millis()
-                    ))),
-                }
-            }
-        };
-
-        if outcome.is_err() {
-            if let Some(failed) = guard.take() {
-                failed.kill_and_cleanup().await;
+fn remaining_timeout(deadline: Option<Instant>, fallback_ms: u64) -> Result<Duration, GpuError> {
+    match deadline {
+        Some(limit_time) => {
+            let now = Instant::now();
+            if now >= limit_time {
+                Err(GpuError::TimedOut(format!(
+                    "confined compute worker timed out after {fallback_ms} ms"
+                )))
+            } else {
+                Ok(limit_time.saturating_duration_since(now))
             }
         }
-        outcome
-    }
-
-    async fn shutdown(&self) {
-        let mut guard = self.live.lock().await;
-        if let Some(process) = guard.take() {
-            process.kill_and_cleanup().await;
-        }
+        None => Ok(Duration::from_millis(fallback_ms)),
     }
 }
 
@@ -516,17 +203,35 @@ impl ComputeBackendPort for ConfinedComputeWorker {
         resident_count: usize,
         allow_custom_kernels: bool,
     ) -> Result<GpuDeviceInfo, GpuError> {
+        self.warm_with_cancel(
+            limits,
+            resident_bytes,
+            resident_count,
+            allow_custom_kernels,
+            &CancelSignal::never(),
+        )
+        .await
+    }
+
+    async fn warm_with_cancel(
+        &self,
+        limits: &ComputeLimits,
+        resident_bytes: u64,
+        resident_count: usize,
+        allow_custom_kernels: bool,
+        cancel: &CancelSignal,
+    ) -> Result<GpuDeviceInfo, GpuError> {
         limits.validate()?;
         let request_id = self.allocate_request_id()?;
         let timeout = Duration::from_millis(limits.timeout_ms);
-        let cancel = CancelSignal::never();
+        let mut reset_guard = ResetColdOnDrop::armed(&self.status);
         let response = self
             .transport
             .round_trip(
                 &WorkerRequestFrame::Warm { request_id },
                 limits.max_worker_frame_bytes,
                 timeout,
-                &cancel,
+                cancel,
             )
             .await?;
 
@@ -546,6 +251,7 @@ impl ComputeBackendPort for ConfinedComputeWorker {
                 let clean_device = sanitize_diagnostic_text(&device_name);
                 let clean_note = note.as_deref().map(sanitize_diagnostic_text);
                 self.update_status(BackendState::Warm, clean_device, clean_note);
+                reset_guard.disarm();
                 Ok(self.device_info(limits, resident_bytes, resident_count, allow_custom_kernels))
             }
             WorkerResponseFrame::Error { message, .. } => {
@@ -556,6 +262,7 @@ impl ComputeBackendPort for ConfinedComputeWorker {
                     "confined-worker".to_owned(),
                     Some(clean.clone()),
                 );
+                reset_guard.disarm();
                 Err(GpuError::WorkerOperation(clean))
             }
             WorkerResponseFrame::Result { .. } => {
@@ -567,6 +274,19 @@ impl ComputeBackendPort for ConfinedComputeWorker {
         }
     }
 
+    fn manages_internal_deadline(&self) -> bool {
+        true
+    }
+
+    async fn cleanup_after_interrupt(&self) {
+        self.transport.await_pending_cleanup().await;
+        let mut guard = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.state = BackendState::Cold;
+    }
+
     async fn execute_op(
         &self,
         request: ComputeOpRequest,
@@ -574,9 +294,11 @@ impl ComputeBackendPort for ConfinedComputeWorker {
         cancel: &CancelSignal,
     ) -> Result<ComputeOpOutput, GpuError> {
         limits.validate()?;
-        let validated = validate_and_normalize_op_request(request, limits)?;
+        let deadline = Instant::now().checked_add(Duration::from_millis(limits.timeout_ms));
+        let validated = validate_and_normalize_op_request(request, limits, cancel, deadline)?;
         let request_id = self.allocate_request_id()?;
-        let timeout = Duration::from_millis(limits.timeout_ms);
+        let timeout = remaining_timeout(deadline, limits.timeout_ms)?;
+        let mut reset_guard = ResetColdOnDrop::armed(&self.status);
 
         let response = self
             .transport
@@ -618,11 +340,18 @@ impl ComputeBackendPort for ConfinedComputeWorker {
                         )))
                         .await;
                 }
-                if let Err(err) = assert_all_finite(&values, "worker_output") {
+                if let Err(err) = assert_all_finite_with_check(
+                    &values,
+                    "worker_output",
+                    VALIDATION_CANCEL_STRIDE,
+                    || check_worker_cancel_or_deadline(cancel, deadline),
+                ) {
                     return self.fail_protocol(err).await;
                 }
                 if let Some(ref bins) = complex_values {
-                    if let Err(err) = validate_worker_complex(bins, validated.expected_len) {
+                    if let Err(err) =
+                        validate_worker_complex(bins, validated.expected_len, cancel, deadline)
+                    {
                         return self.fail_protocol(err).await;
                     }
                 } else if validated.is_fft {
@@ -655,6 +384,7 @@ impl ComputeBackendPort for ConfinedComputeWorker {
                 }
                 let clean_device = sanitize_diagnostic_text(&device_name);
                 self.update_status(BackendState::Warm, clean_device.clone(), None);
+                reset_guard.disarm();
                 Ok(ComputeOpOutput {
                     device_name: clean_device,
                     backend: ComputeBackendKind::ConfinedWorker,
@@ -664,9 +394,12 @@ impl ComputeBackendPort for ConfinedComputeWorker {
                     steps_executed,
                 })
             }
-            WorkerResponseFrame::Error { message, .. } => Err(GpuError::WorkerOperation(
-                sanitize_diagnostic_text(&message),
-            )),
+            WorkerResponseFrame::Error { message, .. } => {
+                reset_guard.disarm();
+                Err(GpuError::WorkerOperation(sanitize_diagnostic_text(
+                    &message,
+                )))
+            }
             WorkerResponseFrame::Ready { .. } => {
                 self.fail_protocol(GpuError::WorkerProtocol(
                     "unexpected ready frame in response to compute".to_owned(),
@@ -683,10 +416,12 @@ impl ComputeBackendPort for ConfinedComputeWorker {
         cancel: &CancelSignal,
     ) -> Result<KernelOpOutput, GpuError> {
         limits.validate()?;
+        let deadline = Instant::now().checked_add(Duration::from_millis(limits.timeout_ms));
         let (normalized_request, expected_len) =
-            validate_and_normalize_kernel_request(request, limits)?;
+            validate_and_normalize_kernel_request(request, limits, cancel, deadline)?;
         let request_id = self.allocate_request_id()?;
-        let timeout = Duration::from_millis(limits.timeout_ms);
+        let timeout = remaining_timeout(deadline, limits.timeout_ms)?;
+        let mut reset_guard = ResetColdOnDrop::armed(&self.status);
 
         let response = self
             .transport
@@ -725,11 +460,17 @@ impl ComputeBackendPort for ConfinedComputeWorker {
                         )))
                         .await;
                 }
-                if let Err(err) = assert_all_finite(&values, "worker_kernel_output") {
+                if let Err(err) = assert_all_finite_with_check(
+                    &values,
+                    "worker_kernel_output",
+                    VALIDATION_CANCEL_STRIDE,
+                    || check_worker_cancel_or_deadline(cancel, deadline),
+                ) {
                     return self.fail_protocol(err).await;
                 }
                 let clean_device = sanitize_diagnostic_text(&device_name);
                 self.update_status(BackendState::Warm, clean_device.clone(), None);
+                reset_guard.disarm();
                 Ok(KernelOpOutput {
                     device_name: clean_device,
                     backend: ComputeBackendKind::ConfinedWorker,
@@ -737,9 +478,12 @@ impl ComputeBackendPort for ConfinedComputeWorker {
                     steps_executed,
                 })
             }
-            WorkerResponseFrame::Error { message, .. } => Err(GpuError::WorkerOperation(
-                sanitize_diagnostic_text(&message),
-            )),
+            WorkerResponseFrame::Error { message, .. } => {
+                reset_guard.disarm();
+                Err(GpuError::WorkerOperation(sanitize_diagnostic_text(
+                    &message,
+                )))
+            }
             WorkerResponseFrame::Ready { .. } => {
                 self.fail_protocol(GpuError::WorkerProtocol(
                     "unexpected ready frame in response to kernel".to_owned(),
