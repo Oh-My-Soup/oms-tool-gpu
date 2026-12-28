@@ -9,11 +9,16 @@ mod numeric;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use self::numeric::assert_all_finite_with_check;
-pub use self::numeric::{assert_all_finite, exact_usize_to_f32, narrow_f64_to_finite_f32};
-use crate::error::GpuError;
+pub use self::numeric::{
+    assert_all_complex_finite, assert_all_finite, exact_usize_to_f32, narrow_f64_to_finite_f32,
+};
+use crate::{error::GpuError, types::ResidentBufferKind};
 
 /// Bytes per single-precision `f32` element.
 pub const F32_BYTES: u64 = 4;
+
+/// Bytes per single-precision [`crate::types::ComplexF32`] element (`re: f32, im: f32`).
+pub const COMPLEX_F32_BYTES: u64 = 8;
 
 /// Default maximum `f32` elements per vector or tensor buffer (`1,048,576` = 4 MiB).
 pub const DEFAULT_MAX_ELEMENTS: usize = 1_048_576;
@@ -435,6 +440,42 @@ impl ComputeLimits {
                 "byte footprint for {elements} elements overflows u64"
             ))
         })
+    }
+
+    /// Check that `elements` is non-zero and `<= max_elements`, returning its exact
+    /// [`crate::types::ComplexF32`] byte footprint (`elements * 8`) using checked multiplication.
+    pub fn checked_complex_element_bytes(&self, elements: usize) -> Result<u64, GpuError> {
+        if elements == 0 {
+            return Err(GpuError::InvalidArgument(
+                "complex vector must contain at least 1 element".to_owned(),
+            ));
+        }
+        let effective_max = self.max_elements.min(HARD_MAX_ELEMENTS);
+        if elements > effective_max {
+            return Err(GpuError::LimitExceeded(format!(
+                "complex vector element count {elements} exceeds limit {effective_max}"
+            )));
+        }
+        let count_u64 = u64::try_from(elements).map_err(|_| {
+            GpuError::LimitExceeded(format!("complex element count {elements} overflows u64"))
+        })?;
+        count_u64.checked_mul(COMPLEX_F32_BYTES).ok_or_else(|| {
+            GpuError::LimitExceeded(format!(
+                "byte footprint for {elements} complex elements overflows u64"
+            ))
+        })
+    }
+
+    /// Return the checked byte footprint for a typed resident buffer of `kind` and `elements`.
+    pub fn checked_buffer_bytes(
+        &self,
+        kind: ResidentBufferKind,
+        elements: usize,
+    ) -> Result<u64, GpuError> {
+        match kind {
+            ResidentBufferKind::F32 => self.checked_element_bytes(elements),
+            ResidentBufferKind::ComplexF32 => self.checked_complex_element_bytes(elements),
+        }
     }
 
     /// Pre-allocation validation for row-major `matmul(a[rows, inner], b[inner, cols])`.

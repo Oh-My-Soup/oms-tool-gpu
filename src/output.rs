@@ -18,7 +18,10 @@ use crate::{
     error::GpuError,
     input::{build_sanitized_tool_output, preview_values_json},
     limits::{ComputeLimits, HARD_MAX_RESPONSE_BYTES},
-    resident::{ResidentBufferStore, StagedResidentBuffer},
+    resident::{
+        ResidentBufferStore, ResidentSliceData, StagedResidentBuffer, TypedSliceLimit,
+        commit_staged_pair, derive_complex_label,
+    },
     types::{ComplexF32, KernelExecutionPlan, ResidentBufferInfo},
 };
 
@@ -197,6 +200,31 @@ pub(crate) fn bounded_page_len(values: &[f32], max_page_bytes: usize) -> usize {
     low
 }
 
+/// Compute the largest prefix length (`<= bins.len().min(MAX_INLINE_COMPLEX_ELEMENTS)`) of
+/// complex bins whose serialized JSON fits within `max_page_bytes`.
+pub(crate) fn bounded_complex_page_len(bins: &[ComplexF32], max_page_bytes: usize) -> usize {
+    let high_cap = bins.len().min(MAX_INLINE_COMPLEX_ELEMENTS);
+    if high_cap == 0 {
+        return 0;
+    }
+    let full_slice = bins.get(..high_cap).unwrap_or(bins);
+    if serialized_size_within(&full_slice, max_page_bytes).is_some() {
+        return high_cap;
+    }
+    let mut low: usize = 0;
+    let mut high = high_cap;
+    while low < high {
+        let mid = low.saturating_add(high.saturating_sub(low).div_ceil(2));
+        let candidate = bins.get(..mid).unwrap_or(bins);
+        if serialized_size_within(&candidate, max_page_bytes).is_some() {
+            low = mid;
+        } else {
+            high = mid.saturating_sub(1);
+        }
+    }
+    low
+}
+
 /// Compute the largest prefix length (`<= max_elements`) of complex FFT bins whose serialized JSON
 /// fits within `max_preview_bytes`.
 pub(crate) fn bounded_complex_preview_len(
@@ -310,8 +338,9 @@ pub(crate) fn build_validated_tool_output(
 }
 
 /// Finalize a [`ComputeOpOutput`] into a wire-bounded [`ToolOutput`], spilling oversized vector
-/// results into a session-fenced resident buffer and committing `store_as` / overflow storage ONLY
-/// AFTER wire-frame validation succeeds.
+/// results (and full complex FFT spectra via typed `complex_f32` handles) into session-fenced
+/// resident buffers and committing `store_as` / overflow storage atomically ONLY AFTER wire-frame
+/// validation succeeds.
 pub(crate) fn finalize_compute_response(
     op_name: &str,
     output: ComputeOpOutput,
@@ -323,7 +352,12 @@ pub(crate) fn finalize_compute_response(
 ) -> Result<ToolOutput, GpuError> {
     let clean_device = sanitize_terminal_text(&output.device_name);
     let budget = effective_response_budget(limits);
-    let preview_budget = (budget / 4).max(256);
+    let has_complex = output.complex_values.is_some();
+    let preview_budget = if budget < 16_384 {
+        (budget / 8).max(64)
+    } else {
+        (budget / 4).max(256)
+    };
     let preview_len = bounded_preview_len(&output.values, limits, preview_budget);
     let preview = preview_values_json(&output.values, preview_len);
 
@@ -340,23 +374,32 @@ pub(crate) fn finalize_compute_response(
     );
 
     let overflow_label = format!("overflow:{op_name}");
-    let mut staged: Option<StagedResidentBuffer> = if inline_fits {
-        match store_as {
-            Some(label) => Some(resident_store.stage_alloc(
+    let complex_label = derive_complex_label(store_as, op_name);
+    let mut staged_values: Option<StagedResidentBuffer> = None;
+    let mut staged_complex: Option<StagedResidentBuffer> = None;
+
+    if inline_fits {
+        if let Some(label) = store_as {
+            staged_values = Some(resident_store.stage_alloc(
                 caller,
                 output.values.clone(),
                 Some(label),
                 limits,
-            )?),
-            None => None,
+            )?);
+            if let Some(ref bins) = output.complex_values {
+                staged_complex = Some(resident_store.stage_alloc_complex(
+                    caller,
+                    bins.clone(),
+                    Some(complex_label.as_str()),
+                    limits,
+                )?);
+            }
         }
-    } else {
-        None
-    };
 
-    if inline_fits {
         let stored_buffer: Option<ResidentBufferInfo> =
-            staged.as_ref().map(StagedResidentBuffer::info);
+            staged_values.as_ref().map(StagedResidentBuffer::info);
+        let complex_buffer: Option<ResidentBufferInfo> =
+            staged_complex.as_ref().map(StagedResidentBuffer::info);
         let summary = json!({
             "op": op_name,
             "device": clean_device,
@@ -364,6 +407,7 @@ pub(crate) fn finalize_compute_response(
             "result": preview,
             "stats": output.stats,
             "stored_buffer": stored_buffer,
+            "complex_buffer": complex_buffer,
             "steps_executed": output.steps_executed,
             "elapsed_micros": elapsed_micros,
         });
@@ -375,40 +419,60 @@ pub(crate) fn finalize_compute_response(
             "complex_values": output.complex_values,
             "stats": output.stats,
             "stored_buffer": stored_buffer,
+            "complex_buffer": complex_buffer,
             "steps_executed": output.steps_executed,
             "elapsed_micros": elapsed_micros,
         });
         if let Ok(tool_out) = build_validated_tool_output(&summary, details, limits) {
-            if let Some(reservation) = staged {
-                let _committed = reservation.commit()?;
-            }
+            commit_staged_pair(staged_values, staged_complex)?;
             return Ok(tool_out);
         }
     }
 
-    // Spill oversized output to a session-fenced resident handle by moving `output.values`
-    // without an extra multi-MiB clone, and return a bounded preview.
+    // Spill oversized output to session-fenced resident handles by moving `output.values` and any
+    // `output.complex_values` without extra multi-MiB clones, returning bounded previews plus
+    // typed resident handles so every scalar and complex bin is losslessly recoverable.
     let total_elements = output.values.len();
+    let complex_preview_budget = if budget < 16_384 {
+        (budget / 16).max(64)
+    } else {
+        (preview_budget / 2).max(128)
+    };
     let complex_preview = output.complex_values.as_deref().map(|bins| {
         let max_bins =
-            bounded_complex_preview_len(bins, preview_len.min(64), (preview_budget / 2).max(128));
+            bounded_complex_preview_len(bins, preview_len.min(64), complex_preview_budget);
         preview_complex_json(bins, max_bins)
     });
-    if staged.is_none() {
+    if staged_values.is_none() {
         let label = store_as.or(Some(overflow_label.as_str()));
-        staged = Some(resident_store.stage_alloc(caller, output.values, label, limits)?);
+        staged_values = Some(resident_store.stage_alloc(caller, output.values, label, limits)?);
     }
-    let stored_buffer: Option<ResidentBufferInfo> = staged.as_ref().map(StagedResidentBuffer::info);
+    if staged_complex.is_none() {
+        if let Some(bins) = output.complex_values {
+            staged_complex = Some(resident_store.stage_alloc_complex(
+                caller,
+                bins,
+                Some(complex_label.as_str()),
+                limits,
+            )?);
+        }
+    }
+    let stored_buffer: Option<ResidentBufferInfo> =
+        staged_values.as_ref().map(StagedResidentBuffer::info);
+    let complex_buffer: Option<ResidentBufferInfo> =
+        staged_complex.as_ref().map(StagedResidentBuffer::info);
     let summary = json!({
         "op": op_name,
         "device": clean_device,
         "backend": output.backend,
         "result": preview,
         "values_omitted": true,
+        "complex_values_omitted": has_complex,
         "total_elements": total_elements,
         "stats": output.stats,
         "stored_buffer": stored_buffer,
         "output_buffer": stored_buffer,
+        "complex_buffer": complex_buffer,
         "steps_executed": output.steps_executed,
         "elapsed_micros": elapsed_micros,
     });
@@ -418,18 +482,18 @@ pub(crate) fn finalize_compute_response(
         "backend": output.backend,
         "result": preview,
         "values_omitted": true,
+        "complex_values_omitted": has_complex,
         "total_elements": total_elements,
         "complex_preview": complex_preview,
         "stats": output.stats,
         "stored_buffer": stored_buffer,
         "output_buffer": stored_buffer,
+        "complex_buffer": complex_buffer,
         "steps_executed": output.steps_executed,
         "elapsed_micros": elapsed_micros,
     });
     let tool_out = build_validated_tool_output(&summary, details, limits)?;
-    if let Some(reservation) = staged {
-        let _committed = reservation.commit()?;
-    }
+    commit_staged_pair(staged_values, staged_complex)?;
     Ok(tool_out)
 }
 
@@ -538,7 +602,8 @@ pub(crate) fn finalize_kernel_response(
     Ok(tool_out)
 }
 
-/// Read and format a wire-bounded (optionally paginated) resident buffer response.
+/// Read and format a wire-bounded (optionally paginated) typed resident buffer response supporting
+/// both `f32` and `complex_f32` resident buffers.
 pub(crate) fn build_resident_read_response(
     resident_store: &ResidentBufferStore,
     caller: SessionId,
@@ -547,32 +612,54 @@ pub(crate) fn build_resident_read_response(
     explicit_limit: Option<usize>,
     limits: &ComputeLimits,
 ) -> Result<ToolOutput, GpuError> {
+    if explicit_limit == Some(0) {
+        return Err(GpuError::InvalidArgument(
+            "`resident_read` `limit` must be >= 1".to_owned(),
+        ));
+    }
+
     let budget = effective_response_budget(limits);
-    let (info, mut values) = match explicit_limit {
-        Some(0) => {
-            return Err(GpuError::InvalidArgument(
-                "`resident_read` `limit` must be >= 1".to_owned(),
-            ));
-        }
-        Some(req_limit) => {
-            if req_limit > MAX_INLINE_F32_ELEMENTS
-                || req_limit.saturating_mul(2) > budget.saturating_sub(1_024)
-            {
-                return Err(GpuError::LimitExceeded(format!(
-                    "`resident_read` `limit` ({req_limit}) exceeds single wire-frame response budget ({budget} bytes)"
-                )));
-            }
-            resident_store.read_slice(caller, buffer_id, offset, req_limit)?
-        }
-        None => {
-            let (info, mut slice) =
-                resident_store.read_slice(caller, buffer_id, offset, MAX_INLINE_F32_ELEMENTS)?;
-            let page_budget = (budget / 2).max(512);
-            let page_len = bounded_page_len(&slice, page_budget);
-            slice.truncate(page_len);
-            (info, slice)
-        }
+    let slice_limit = TypedSliceLimit {
+        explicit_limit,
+        max_f32_elements: MAX_INLINE_F32_ELEMENTS,
+        max_complex_elements: MAX_INLINE_COMPLEX_ELEMENTS,
+        budget_bytes: budget,
     };
+    let (info, data) = resident_store.read_typed_slice(caller, buffer_id, offset, &slice_limit)?;
+
+    match data {
+        ResidentSliceData::F32(values) => {
+            build_f32_resident_read_response(&info, values, offset, explicit_limit, budget, limits)
+        }
+        ResidentSliceData::ComplexF32(bins) => build_complex_resident_read_response(
+            &info,
+            bins,
+            offset,
+            explicit_limit,
+            budget,
+            limits,
+        ),
+    }
+}
+
+fn build_f32_resident_read_response(
+    info: &ResidentBufferInfo,
+    mut values: Vec<f32>,
+    offset: usize,
+    explicit_limit: Option<usize>,
+    budget: usize,
+    limits: &ComputeLimits,
+) -> Result<ToolOutput, GpuError> {
+    if explicit_limit.is_none() {
+        let page_budget = (budget / 2).max(512);
+        let page_len = bounded_page_len(&values, page_budget);
+        values.truncate(page_len);
+    }
+    if offset < info.elements && values.is_empty() {
+        return Err(GpuError::LimitExceeded(format!(
+            "`resident_read` could not fit even 1 `f32` element within response budget ({budget} bytes)"
+        )));
+    }
 
     let returned = values.len();
     let end = offset.saturating_add(returned);
@@ -583,11 +670,10 @@ pub(crate) fn build_resident_read_response(
     let preview_len = bounded_preview_len(&values, limits, preview_budget);
     let preview = preview_values_json(&values, preview_len);
 
-    // If caller passed no explicit limit and the exact combined JSON still barely exceeded budget,
-    // shrink the returned page until it fits cleanly inside `max_response_bytes`.
     let summary = json!({
         "op": "resident_read",
         "buffer": info,
+        "kind": info.kind,
         "offset": offset,
         "returned_elements": returned,
         "total_elements": info.elements,
@@ -598,6 +684,7 @@ pub(crate) fn build_resident_read_response(
     let details = json!({
         "op": "resident_read",
         "buffer": info,
+        "kind": info.kind,
         "offset": offset,
         "returned_elements": returned,
         "total_elements": info.elements,
@@ -611,6 +698,11 @@ pub(crate) fn build_resident_read_response(
         Err(_) => {
             let safe_len = bounded_page_len(&values, budget / 4);
             values.truncate(safe_len);
+            if offset < info.elements && values.is_empty() {
+                return Err(GpuError::LimitExceeded(format!(
+                    "`resident_read` could not fit even 1 `f32` element within response budget ({budget} bytes)"
+                )));
+            }
             let new_end = offset.saturating_add(values.len());
             let new_truncated = new_end < info.elements;
             let new_next = new_truncated.then_some(new_end);
@@ -619,6 +711,7 @@ pub(crate) fn build_resident_read_response(
             let shrunk_summary = json!({
                 "op": "resident_read",
                 "buffer": info,
+                "kind": info.kind,
                 "offset": offset,
                 "returned_elements": values.len(),
                 "total_elements": info.elements,
@@ -629,12 +722,108 @@ pub(crate) fn build_resident_read_response(
             let shrunk_details = json!({
                 "op": "resident_read",
                 "buffer": info,
+                "kind": info.kind,
                 "offset": offset,
                 "returned_elements": values.len(),
                 "total_elements": info.elements,
                 "truncated": new_truncated,
                 "next_offset": new_next,
                 "values": values,
+            });
+            build_validated_tool_output(&shrunk_summary, shrunk_details, limits)
+        }
+    }
+}
+
+fn build_complex_resident_read_response(
+    info: &ResidentBufferInfo,
+    mut bins: Vec<ComplexF32>,
+    offset: usize,
+    explicit_limit: Option<usize>,
+    budget: usize,
+    limits: &ComputeLimits,
+) -> Result<ToolOutput, GpuError> {
+    if explicit_limit.is_none() {
+        let page_budget = (budget / 2).max(512);
+        let page_len = bounded_complex_page_len(&bins, page_budget);
+        bins.truncate(page_len);
+    }
+    if offset < info.elements && bins.is_empty() {
+        return Err(GpuError::LimitExceeded(format!(
+            "`resident_read` could not fit even 1 `complex_f32` bin within response budget ({budget} bytes)"
+        )));
+    }
+
+    let returned = bins.len();
+    let end = offset.saturating_add(returned);
+    let truncated = end < info.elements;
+    let next_offset = truncated.then_some(end);
+
+    let preview_cap = limits.max_output_preview_elements.min(64);
+    let preview_budget = (budget / 4).max(256);
+    let preview_len = bounded_complex_preview_len(&bins, preview_cap, preview_budget);
+    let preview = preview_complex_json(&bins, preview_len);
+
+    let summary = json!({
+        "op": "resident_read",
+        "buffer": info,
+        "kind": info.kind,
+        "offset": offset,
+        "returned_elements": returned,
+        "total_elements": info.elements,
+        "truncated": truncated,
+        "next_offset": next_offset,
+        "result": preview,
+    });
+    let details = json!({
+        "op": "resident_read",
+        "buffer": info,
+        "kind": info.kind,
+        "offset": offset,
+        "returned_elements": returned,
+        "total_elements": info.elements,
+        "truncated": truncated,
+        "next_offset": next_offset,
+        "complex_values": bins,
+    });
+    match build_validated_tool_output(&summary, details, limits) {
+        Ok(out) => Ok(out),
+        Err(err) if explicit_limit.is_some() => Err(err),
+        Err(_) => {
+            let safe_len = bounded_complex_page_len(&bins, budget / 4);
+            bins.truncate(safe_len);
+            if offset < info.elements && bins.is_empty() {
+                return Err(GpuError::LimitExceeded(format!(
+                    "`resident_read` could not fit even 1 `complex_f32` bin within response budget ({budget} bytes)"
+                )));
+            }
+            let new_end = offset.saturating_add(bins.len());
+            let new_truncated = new_end < info.elements;
+            let new_next = new_truncated.then_some(new_end);
+            let small_preview_len =
+                bounded_complex_preview_len(&bins, preview_cap, (budget / 8).max(128));
+            let small_preview = preview_complex_json(&bins, small_preview_len);
+            let shrunk_summary = json!({
+                "op": "resident_read",
+                "buffer": info,
+                "kind": info.kind,
+                "offset": offset,
+                "returned_elements": bins.len(),
+                "total_elements": info.elements,
+                "truncated": new_truncated,
+                "next_offset": new_next,
+                "result": small_preview,
+            });
+            let shrunk_details = json!({
+                "op": "resident_read",
+                "buffer": info,
+                "kind": info.kind,
+                "offset": offset,
+                "returned_elements": bins.len(),
+                "total_elements": info.elements,
+                "truncated": new_truncated,
+                "next_offset": new_next,
+                "complex_values": bins,
             });
             build_validated_tool_output(&shrunk_summary, shrunk_details, limits)
         }

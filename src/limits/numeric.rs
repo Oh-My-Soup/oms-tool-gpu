@@ -1,7 +1,7 @@
 //! Safe finite floating-point narrowing, exact bounded integer-to-`f32` conversion, and slice
 //! finiteness guards.
 
-use crate::error::GpuError;
+use crate::{error::GpuError, types::ComplexF32};
 
 /// Narrow a finite `f64` to a finite `f32` using exact IEEE-754 round-to-nearest-ties-to-even
 /// semantics, failing closed on `NaN`, `+Inf`, `-Inf`, or overflow beyond `f32::MAX`.
@@ -108,6 +108,19 @@ pub fn exact_usize_to_f32(value: usize, context: &str) -> Result<f32, GpuError> 
 /// infinity.
 pub fn assert_all_finite(values: &[f32], field_name: &str) -> Result<(), GpuError> {
     assert_all_finite_with_check(values, field_name, usize::MAX, || Ok(()))
+}
+
+/// Verify that every [`ComplexF32`] bin in `bins` has finite `re` and `im` components, failing
+/// closed on the first `NaN` or infinity.
+pub fn assert_all_complex_finite(bins: &[ComplexF32], field_name: &str) -> Result<(), GpuError> {
+    for (idx, bin) in bins.iter().enumerate() {
+        if !bin.re.is_finite() || !bin.im.is_finite() {
+            return Err(GpuError::NonFiniteValue(format!(
+                "`{field_name}` contains non-finite complex value at index {idx}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Verify that every element in `values` is a finite `f32`, invoking `on_stride` every `stride`

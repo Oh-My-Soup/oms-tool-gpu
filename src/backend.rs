@@ -50,6 +50,7 @@ pub fn supported_gpu_operations() -> Vec<String> {
         "fft",
         "eval",
         "resident_alloc",
+        "resident_append",
         "resident_read",
         "resident_free",
         "resident_list",

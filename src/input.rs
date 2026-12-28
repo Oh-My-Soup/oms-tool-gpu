@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     error::GpuError,
     limits::{ComputeLimits, narrow_f64_to_finite_f32},
-    types::DevicePreference,
+    types::{ComplexF32, DevicePreference},
 };
 
 /// Extract a JSON object map and reject any key not present in `allowed_keys` fail-closed.
@@ -203,6 +203,41 @@ pub(crate) fn extract_bounded_f32_vector(
         })?;
         let val = narrow_f64_to_finite_f32(raw, &format!("`{field}`[{idx}]"))?;
         out.push(val);
+    }
+    Ok(out)
+}
+
+/// Extract a bounded vector of finite [`ComplexF32`] `{ re, im }` objects from JSON, checking
+/// `limits` BEFORE allocating the output `Vec<ComplexF32>`.
+pub(crate) fn extract_bounded_complex_vector(
+    value: &Value,
+    field: &str,
+    limits: &ComputeLimits,
+) -> Result<Vec<ComplexF32>, GpuError> {
+    let items = value.as_array().ok_or_else(|| {
+        GpuError::InvalidArgument(format!(
+            "`{field}` must be an array of finite complex `{{re, im}}` objects"
+        ))
+    })?;
+    if items.is_empty() {
+        return Err(GpuError::InvalidArgument(format!(
+            "`{field}` must contain at least 1 complex element"
+        )));
+    }
+    let _bytes = limits.checked_complex_element_bytes(items.len())?;
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = expect_strict_object(item, field, &["re", "im"])?;
+        let re_raw = obj.get("re").and_then(Value::as_f64).ok_or_else(|| {
+            GpuError::InvalidArgument(format!("`{field}`[{idx}].re must be a finite JSON number"))
+        })?;
+        let im_raw = obj.get("im").and_then(Value::as_f64).ok_or_else(|| {
+            GpuError::InvalidArgument(format!("`{field}`[{idx}].im must be a finite JSON number"))
+        })?;
+        let re = narrow_f64_to_finite_f32(re_raw, &format!("`{field}`[{idx}].re"))?;
+        let im = narrow_f64_to_finite_f32(im_raw, &format!("`{field}`[{idx}].im"))?;
+        out.push(ComplexF32 { re, im });
     }
     Ok(out)
 }

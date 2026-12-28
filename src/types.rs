@@ -180,6 +180,17 @@ pub struct VectorStats {
     pub l2_norm: f32,
 }
 
+/// Element representation stored inside a session-fenced resident buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentBufferKind {
+    /// Contiguous finite `f32` scalars (`4` bytes per element).
+    #[default]
+    F32,
+    /// Contiguous finite [`ComplexF32`] `{ re, im }` pairs (`8` bytes per element).
+    ComplexF32,
+}
+
 /// Metadata describing one session-owned resident buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidentBufferInfo {
@@ -188,9 +199,12 @@ pub struct ResidentBufferInfo {
     /// Optional sanitized caller label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Number of stored finite `f32` elements.
+    /// Stored element representation (`f32` or `complex_f32`).
+    #[serde(default)]
+    pub kind: ResidentBufferKind,
+    /// Number of stored elements (`f32` scalars or [`ComplexF32`] bins).
     pub elements: usize,
-    /// Exact byte size (`elements * 4`).
+    /// Exact byte size (`elements * 4` for `f32`, `elements * 8` for `complex_f32`).
     pub byte_size: u64,
     /// Monotonic creation sequence number.
     pub created_seq: u64,

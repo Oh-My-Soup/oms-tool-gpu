@@ -14,13 +14,13 @@ use oms_sdk::{
     Tool as _, ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_gpu::{
-    BackendState, BinaryOp, ComputeBackendKind, ComputeBackendPort, ComputeLimits,
+    BackendState, BinaryOp, ComplexF32, ComputeBackendKind, ComputeBackendPort, ComputeLimits,
     ComputeOpRequest, ConfinedComputeWorker, ConfinedWorkerConfig, DuplexWorkerTransport,
     GPU_COMPUTE_HANDLE, GPU_KERNEL_HANDLE, GPU_KERNEL_TOOL_ID, GPU_TOOL_ID, GPU_WORKER_HANDLE,
     GpuError, GpuKernelTool, GpuTool, GpuToolConfig, MODULE_ID, MODULE_VERSION, ReduceOp,
     ResidentBufferStore, SafeCpuComputeBackend, SimilarityOp, WorkerRequestFrame,
     WorkerResponseFrame, build_rpc_server, build_worker_confinement_policy,
-    serve_tool_io_with_backends, worker_stdio_config,
+    narrow_f64_to_finite_f32, serve_tool_io_with_backends, worker_stdio_config,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -1537,4 +1537,576 @@ async fn rpc_disconnect_releases_session_resident_buffers_and_restores_global_qu
         .unwrap()
         .unwrap();
     assert_eq!(shared_store.global_stats(), (0, 0));
+}
+
+async fn upload_f32_vector_via_rpc(
+    client: &RpcToolClient,
+    session: SessionId,
+    values: &[f32],
+    label: &str,
+    grants: &[CapabilitySpec],
+) -> String {
+    const CHUNK_ELEMS: usize = 16_384;
+    let mut chunks = values.chunks(CHUNK_ELEMS);
+    let first = chunks.next().unwrap();
+    let alloc = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "resident_alloc",
+                "a": first,
+                "label": label
+            }),
+            grants.to_vec(),
+        ))
+        .await
+        .unwrap();
+    let buf_id = alloc.details_json["buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(alloc.details_json["buffer"]["kind"], "f32");
+
+    let mut uploaded = first.len();
+    for chunk in chunks {
+        let app = client
+            .invoke_tool(make_invocation(
+                GPU_TOOL_ID,
+                session,
+                json!({
+                    "op": "resident_append",
+                    "buffer_id": buf_id,
+                    "a": chunk
+                }),
+                grants.to_vec(),
+            ))
+            .await
+            .unwrap();
+        uploaded += chunk.len();
+        assert_eq!(app.details_json["buffer"]["kind"], "f32");
+        assert_eq!(app.details_json["buffer"]["elements"], uploaded);
+        assert_eq!(app.details_json["buffer"]["byte_size"], uploaded * 4);
+        assert_eq!(app.details_json["appended_elements"], chunk.len());
+    }
+    assert_eq!(uploaded, values.len());
+    buf_id
+}
+
+async fn upload_complex_bins_via_rpc(
+    client: &RpcToolClient,
+    session: SessionId,
+    bins: &[ComplexF32],
+    label: &str,
+    grants: &[CapabilitySpec],
+) -> String {
+    const CHUNK_BINS: usize = 4_096;
+    let mut chunks = bins.chunks(CHUNK_BINS);
+    let first = chunks.next().unwrap();
+    let alloc = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "resident_alloc",
+                "complex_values": first,
+                "label": label
+            }),
+            grants.to_vec(),
+        ))
+        .await
+        .unwrap();
+    let buf_id = alloc.details_json["buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(alloc.details_json["buffer"]["kind"], "complex_f32");
+
+    let mut uploaded = first.len();
+    for chunk in chunks {
+        let app = client
+            .invoke_tool(make_invocation(
+                GPU_TOOL_ID,
+                session,
+                json!({
+                    "op": "resident_append",
+                    "buffer_id": buf_id,
+                    "complex_values": chunk
+                }),
+                grants.to_vec(),
+            ))
+            .await
+            .unwrap();
+        uploaded += chunk.len();
+        assert_eq!(app.details_json["buffer"]["kind"], "complex_f32");
+        assert_eq!(app.details_json["buffer"]["elements"], uploaded);
+        assert_eq!(app.details_json["buffer"]["byte_size"], uploaded * 8);
+        assert_eq!(app.details_json["appended_elements"], chunk.len());
+    }
+    assert_eq!(uploaded, bins.len());
+    buf_id
+}
+
+async fn read_all_complex_bins_via_rpc(
+    client: &RpcToolClient,
+    session: SessionId,
+    buffer_id: &str,
+    expected_len: usize,
+    grants: &[CapabilitySpec],
+) -> (Vec<ComplexF32>, usize) {
+    let mut recovered = Vec::with_capacity(expected_len);
+    let mut offset: usize = 0;
+    let mut pages: usize = 0;
+
+    loop {
+        let page = client
+            .invoke_tool(make_invocation(
+                GPU_TOOL_ID,
+                session,
+                json!({
+                    "op": "resident_read",
+                    "buffer_id": buffer_id,
+                    "offset": offset
+                }),
+                grants.to_vec(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(page.details_json["kind"], "complex_f32");
+        assert_eq!(page.details_json["buffer"]["kind"], "complex_f32");
+        assert_eq!(page.details_json["offset"], offset);
+        assert_eq!(page.details_json["total_elements"], expected_len);
+        assert!(page.details_json.get("values").is_none());
+
+        let page_bins = page.details_json["complex_values"].as_array().unwrap();
+        let returned =
+            usize::try_from(page.details_json["returned_elements"].as_u64().unwrap()).unwrap();
+        assert_eq!(page_bins.len(), returned);
+        assert!(
+            returned > 0,
+            "pagination page at offset {offset} made no progress"
+        );
+
+        for bin in page_bins {
+            let re = narrow_f64_to_finite_f32(bin["re"].as_f64().unwrap(), "rpc_fft_re").unwrap();
+            let im = narrow_f64_to_finite_f32(bin["im"].as_f64().unwrap(), "rpc_fft_im").unwrap();
+            recovered.push(ComplexF32 { re, im });
+        }
+
+        pages += 1;
+        let truncated = page.details_json["truncated"].as_bool().unwrap();
+        if truncated {
+            let next_offset =
+                usize::try_from(page.details_json["next_offset"].as_u64().unwrap()).unwrap();
+            assert_eq!(next_offset, offset + returned);
+            offset = next_offset;
+        } else {
+            assert!(page.details_json["next_offset"].is_null());
+            assert_eq!(offset + returned, expected_len);
+            break;
+        }
+    }
+
+    assert_eq!(recovered.len(), expected_len);
+    (recovered, pages)
+}
+
+#[tokio::test]
+async fn large_65536_point_fft_forward_recover_and_inverse_roundtrip_over_stdio_rpc() {
+    const FFT_LEN: usize = 65_536;
+    const FFT_LEN_F64: f64 = 65_536.0;
+
+    // Build a deterministic 65,536-point real signal combining DC, cosine (real spectrum), and
+    // sine (imaginary spectrum) tones so both magnitude and phase are rigorously exercised.
+    let original: Vec<f32> = (0..FFT_LEN)
+        .map(|idx| {
+            let idx_f64 = f64::from(u32::try_from(idx).unwrap());
+            let phase_base = std::f64::consts::TAU * idx_f64 / FFT_LEN_F64;
+            let sample = 1.25 + 2.0 * (13.0 * phase_base).cos() - 1.5 * (137.0 * phase_base).sin()
+                + 0.75 * (2_048.0 * phase_base).cos()
+                + 0.5 * (12_345.0 * phase_base).sin();
+            narrow_f64_to_finite_f32(sample, "fft_signal").unwrap()
+        })
+        .collect();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_oms-tool-gpu"))
+        .args(["--connection-epoch", "1"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms/test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::initial(),
+        host_info.clone(),
+        Arc::new(DenyAllHostCapProxy::new(
+            "stdio 65536-pt fft roundtrip test",
+        )),
+        limits.clone(),
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    let session = SessionId::new(91);
+    let gpu_grants = spawn_grant(&[GPU_COMPUTE_HANDLE]);
+
+    // Upload the 65,536-point real input signal in bounded wire-safe chunks (`resident_alloc` +
+    // `resident_append`) so every RPC request stays strictly below the 1 MiB default wire cap.
+    let sig_id =
+        upload_f32_vector_via_rpc(&client, session, &original, "sig_65536", &gpu_grants).await;
+
+    // 1) Forward 65,536-point FFT spills BOTH magnitudes (`f32`) AND full complex bins
+    // (`complex_f32`) within the 1 MiB stdio RPC frame limit.
+    let fwd = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "fft",
+                "a_buffer": sig_id,
+                "direction": "forward",
+                "store_as": "spec_65536"
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fwd.details_json["values_omitted"], true);
+    assert_eq!(fwd.details_json["complex_values_omitted"], true);
+    assert_eq!(fwd.details_json["total_elements"], FFT_LEN);
+    assert!(fwd.details_json.get("values").is_none());
+    assert!(fwd.details_json.get("complex_values").is_none());
+
+    let mag_info = &fwd.details_json["output_buffer"];
+    let mag_id = mag_info["buffer_id"].as_str().unwrap().to_owned();
+    assert_eq!(mag_info["kind"], "f32");
+    assert_eq!(mag_info["label"], "spec_65536");
+    assert_eq!(mag_info["elements"], FFT_LEN);
+    assert_eq!(mag_info["byte_size"], FFT_LEN * 4);
+
+    let complex_info = &fwd.details_json["complex_buffer"];
+    let complex_id = complex_info["buffer_id"].as_str().unwrap().to_owned();
+    assert_eq!(complex_info["kind"], "complex_f32");
+    assert_eq!(complex_info["label"], "spec_65536:complex");
+    assert_eq!(complex_info["elements"], FFT_LEN);
+    assert_eq!(complex_info["byte_size"], FFT_LEN * 8);
+    assert_eq!(fwd.details_json["complex_preview"]["count"], FFT_LEN);
+    assert_eq!(fwd.details_json["complex_preview"]["truncated"], true);
+
+    // 2) Recover ALL 65,536 complex bins over real stdio RPC via paginated `resident_read`.
+    let (spectrum, fwd_pages) =
+        read_all_complex_bins_via_rpc(&client, session, &complex_id, FFT_LEN, &gpu_grants).await;
+    assert!(
+        fwd_pages >= 8,
+        "expected multi-page complex recovery (>= 8 pages for 65,536 bins), got {fwd_pages}"
+    );
+
+    // Verify exact real AND imaginary spectral components (proving phase is preserved!).
+    assert!((spectrum[0].re - 81_920.0).abs() < 1.0);
+    assert!(spectrum[0].im.abs() < 1.0);
+    assert!((spectrum[13].re - 65_536.0).abs() < 1.0);
+    assert!(spectrum[13].im.abs() < 1.0);
+    assert!((spectrum[FFT_LEN - 13].re - 65_536.0).abs() < 1.0);
+    assert!(spectrum[137].re.abs() < 1.0);
+    assert!((spectrum[137].im - 49_152.0).abs() < 1.0);
+    assert!((spectrum[FFT_LEN - 137].im + 49_152.0).abs() < 1.0);
+    assert!((spectrum[2_048].re - 24_576.0).abs() < 1.0);
+    assert!(spectrum[2_048].im.abs() < 1.0);
+    assert!(spectrum[12_345].re.abs() < 1.0);
+    assert!((spectrum[12_345].im + 16_384.0).abs() < 1.0);
+    assert!((spectrum[FFT_LEN - 12_345].im - 16_384.0).abs() < 1.0);
+
+    // Verify Parseval's energy identity across ALL 65,536 recovered bins.
+    let time_energy: f64 = original
+        .iter()
+        .map(|val| f64::from(*val) * f64::from(*val))
+        .sum();
+    let freq_energy: f64 = spectrum
+        .iter()
+        .map(|bin| f64::from(bin.re) * f64::from(bin.re) + f64::from(bin.im) * f64::from(bin.im))
+        .sum::<f64>()
+        / FFT_LEN_F64;
+    assert!(
+        (time_energy - freq_energy).abs() / time_energy < 1e-5,
+        "Parseval energy mismatch: time={time_energy} freq={freq_energy}"
+    );
+
+    // Spot-check magnitudes buffer against `hypot(re, im)` of recovered complex bins.
+    for probe_idx in [0_usize, 13, 137, 12_345, FFT_LEN - 137] {
+        let mag_read = client
+            .invoke_tool(make_invocation(
+                GPU_TOOL_ID,
+                session,
+                json!({
+                    "op": "resident_read",
+                    "buffer_id": mag_id,
+                    "offset": probe_idx,
+                    "limit": 1
+                }),
+                gpu_grants.clone(),
+            ))
+            .await
+            .unwrap();
+        let stored_mag = mag_read.details_json["values"][0].as_f64().unwrap();
+        let expected_mag =
+            f64::from(spectrum[probe_idx].re).hypot(f64::from(spectrum[probe_idx].im));
+        assert!((stored_mag - expected_mag).abs() < 1e-2);
+    }
+
+    // Explicit oversized `limit` on a `complex_f32` buffer fails closed before allocation.
+    let too_big_complex_read = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "resident_read",
+                "buffer_id": complex_id,
+                "offset": 0,
+                "limit": 20_000
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(too_big_complex_read, SdkError::InvalidArgument(_)));
+
+    // 3) Inverse 65,536-point FFT directly from the typed `complex_buffer` handle over stdio RPC.
+    let inv_direct = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "fft",
+                "direction": "inverse",
+                "complex_buffer": complex_id
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(inv_direct.details_json["values_omitted"], true);
+    assert_eq!(inv_direct.details_json["complex_values_omitted"], true);
+    let inv_complex_id = inv_direct.details_json["complex_buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Recover ALL 65,536 inverse-transformed samples over stdio RPC and verify exact recovery.
+    let (reconstructed, inv_pages) =
+        read_all_complex_bins_via_rpc(&client, session, &inv_complex_id, FFT_LEN, &gpu_grants)
+            .await;
+    assert!(inv_pages >= 8);
+    let mut max_re_err: f32 = 0.0;
+    let mut max_im_err: f32 = 0.0;
+    for (idx, (&expected, bin)) in original.iter().zip(reconstructed.iter()).enumerate() {
+        let re_err = (bin.re - expected).abs();
+        let im_err = bin.im.abs();
+        if re_err > max_re_err {
+            max_re_err = re_err;
+        }
+        if im_err > max_im_err {
+            max_im_err = im_err;
+        }
+        assert!(
+            re_err < 1e-3 && im_err < 1e-3,
+            "inverse FFT sample {idx} mismatch: got ({}, {}), expected ({expected}, 0.0)",
+            bin.re,
+            bin.im
+        );
+    }
+    assert!(max_re_err < 1e-3 && max_im_err < 1e-3);
+
+    // 4) Also prove full external roundtrip: feed the CLIENT-RECOVERED 65,536 complex bins back
+    // over stdio RPC (`resident_alloc` real + imag -> `fft` inverse) AND `a_buffer: complex_id`.
+    let inv_via_a_buf = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "fft",
+                "direction": "inverse",
+                "a_buffer": complex_id
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    let inv_via_a_id = inv_via_a_buf.details_json["complex_buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inv_a_tail = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "resident_read",
+                "buffer_id": inv_via_a_id,
+                "offset": FFT_LEN - 4,
+                "limit": 4
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    for (tail_offset, bin_json) in inv_a_tail.details_json["complex_values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let orig_val = original[FFT_LEN - 4 + tail_offset];
+        assert!((bin_json["re"].as_f64().unwrap() - f64::from(orig_val)).abs() < 1e-3);
+        assert!(bin_json["im"].as_f64().unwrap().abs() < 1e-3);
+    }
+
+    // Upload the CLIENT-RECOVERED 65,536 complex bins back into a brand-new typed `complex_f32`
+    // resident buffer over bounded stdio RPC frames (`resident_alloc` + `resident_append`) and
+    // run inverse FFT on that re-uploaded complex spectrum to prove full external roundtrip.
+    let reuploaded_complex_id = upload_complex_bins_via_rpc(
+        &client,
+        session,
+        &spectrum,
+        "spectrum_from_client",
+        &gpu_grants,
+    )
+    .await;
+    let inv_external = client
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "fft",
+                "direction": "inverse",
+                "complex_buffer": reuploaded_complex_id
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    let inv_ext_id = inv_external.details_json["complex_buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (ext_reconstructed, _) =
+        read_all_complex_bins_via_rpc(&client, session, &inv_ext_id, FFT_LEN, &gpu_grants).await;
+    for (&expected, bin) in original.iter().zip(ext_reconstructed.iter()) {
+        assert!((bin.re - expected).abs() < 1e-3);
+        assert!(bin.im.abs() < 1e-3);
+    }
+
+    drop(client);
+    drop(child.kill().await);
+    drop(child.wait().await);
+
+    // 5) Insufficient resident quota for BOTH magnitudes (256 KiB) + complex (512 KiB) = 768 KiB:
+    // with `--max-resident-bytes 524288` (512 KiB), a 65,536-pt FFT fails closed BEFORE compute
+    // and commits 0 handles / 0 bytes (never leaks a partial magnitudes-only buffer).
+    let mut child_quota = tokio::process::Command::new(env!("CARGO_BIN_EXE_oms-tool-gpu"))
+        .args(["--connection-epoch", "1", "--max-resident-bytes", "524288"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let client_quota = RpcToolClient::from_child(
+        &mut child_quota,
+        ConnectionEpoch::initial(),
+        host_info.clone(),
+        Arc::new(DenyAllHostCapProxy::new("stdio fft quota rollback test")),
+        limits.clone(),
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+    let quota_err = client_quota
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "fft",
+                "a": vec![1.0_f32; FFT_LEN],
+                "direction": "forward",
+                "store_as": "must_rollback_fft"
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(quota_err, SdkError::InvalidArgument(_)));
+    let list_after_quota = client_quota
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({"op": "resident_list"}),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_after_quota.details_json["count"], 0);
+    assert_eq!(list_after_quota.details_json["session_bytes"], 0);
+    drop(client_quota);
+    drop(child_quota.kill().await);
+    drop(child_quota.wait().await);
+
+    // 6) Tight `--max-response-bytes 4096` (minimum allowed wire budget): a large FFT STILL
+    // spills cleanly and pages complex bins inside 4,096-byte responses.
+    let mut child_tight = tokio::process::Command::new(env!("CARGO_BIN_EXE_oms-tool-gpu"))
+        .args(["--connection-epoch", "1", "--max-response-bytes", "4096"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let client_tight = RpcToolClient::from_child(
+        &mut child_tight,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("stdio fft tight 4k response test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+    let tight_fwd = client_tight
+        .invoke_tool(make_invocation(
+            GPU_TOOL_ID,
+            session,
+            json!({
+                "op": "fft",
+                "a": vec![1.0_f32; 256],
+                "direction": "forward",
+                "store_as": "tight_fft_256"
+            }),
+            gpu_grants.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(tight_fwd.details_json["values_omitted"], true);
+    assert_eq!(tight_fwd.details_json["complex_values_omitted"], true);
+    let tight_complex_id = tight_fwd.details_json["complex_buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (tight_bins, tight_pages) =
+        read_all_complex_bins_via_rpc(&client_tight, session, &tight_complex_id, 256, &gpu_grants)
+            .await;
+    assert!(tight_pages > 1);
+    assert!((tight_bins[0].re - 256.0).abs() < 1e-3);
+    assert!(tight_bins[0].im.abs() < 1e-3);
+
+    drop(client_tight);
+    drop(child_tight.kill().await);
+    drop(child_tight.wait().await);
 }

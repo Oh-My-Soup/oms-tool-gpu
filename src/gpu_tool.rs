@@ -1,6 +1,8 @@
 //! Slot 3 [`GpuTool`] implementing [`oms_sdk::Tool`] for bounded vectorized math, tensor,
 //! signal-processing, expression evaluation, and session-fenced resident buffer operations.
 
+mod schema;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -11,15 +13,20 @@ use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, MountMode, SchedulingClass, SessionId, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext, sanitize_terminal_text};
+use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
 use serde_json::{Map, Value, json};
 
+use self::schema::{
+    GPU_ALLOWED_KEYS, GpuOp, expected_op_output_shape, gpu_input_schema_json, parse_conv_padding,
+    parse_fft_direction, parse_reduce_op, split_complex_bins,
+};
 use crate::{
     backend::{ComputeBackendPort, ComputeOpOutput, ComputeOpRequest, SafeCpuComputeBackend},
     error::GpuError,
     input::{
-        expect_strict_object, extract_bounded_f32_vector, extract_device_preference,
-        extract_optional_str, extract_optional_u64, extract_optional_usize,
+        expect_strict_object, extract_bounded_complex_vector, extract_bounded_f32_vector,
+        extract_device_preference, extract_optional_str, extract_optional_u64,
+        extract_optional_usize,
     },
     limits::ComputeLimits,
     output::{
@@ -29,128 +36,16 @@ use crate::{
     policy::{
         GpuToolConfig, authorize_gpu_invocation, gpu_required_capabilities, has_worker_capability,
     },
-    resident::{ConnectionSessionScope, ResidentBufferStore},
-    types::{
-        BinaryOp, ConvPadding, DevicePreference, FftDirection, GPU_TOOL_ID, ReduceOp, SimilarityOp,
+    resident::{
+        ConnectionSessionScope, ResidentBufferStore, ResidentTypedBuffer, derive_complex_label,
     },
+    types::{BinaryOp, DevicePreference, GPU_TOOL_ID, ReduceOp, ResidentBufferKind, SimilarityOp},
 };
 
 /// Teardown headroom added to the outer safety-net timeout when a backend manages its own inner
 /// deadline and process-tree cleanup, preventing the outer future from dropping before worker
 /// teardown finishes.
 const BACKEND_TEARDOWN_HEADROOM_MS: u64 = 2_000;
-
-const GPU_ALLOWED_KEYS: &[&str] = &[
-    "op",
-    "a",
-    "b",
-    "a_buffer",
-    "b_buffer",
-    "buffer_id",
-    "label",
-    "store_as",
-    "offset",
-    "limit",
-    "rows",
-    "inner",
-    "cols",
-    "stride",
-    "padding",
-    "direction",
-    "reduce_op",
-    "expression",
-    "device",
-    "timeout_ms",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GpuOp {
-    Info,
-    Warm,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Dot,
-    Reduce,
-    Sum,
-    Mean,
-    Min,
-    Max,
-    Stats,
-    Cosine,
-    Distance,
-    Matmul,
-    Conv1d,
-    Fft,
-    Eval,
-    ResidentAlloc,
-    ResidentRead,
-    ResidentFree,
-    ResidentList,
-}
-
-impl GpuOp {
-    fn parse(raw: &str) -> Result<Self, GpuError> {
-        match raw {
-            "info" | "status" => Ok(Self::Info),
-            "warm" => Ok(Self::Warm),
-            "add" => Ok(Self::Add),
-            "sub" => Ok(Self::Sub),
-            "mul" => Ok(Self::Mul),
-            "div" => Ok(Self::Div),
-            "dot" => Ok(Self::Dot),
-            "reduce" => Ok(Self::Reduce),
-            "sum" => Ok(Self::Sum),
-            "mean" => Ok(Self::Mean),
-            "min" => Ok(Self::Min),
-            "max" => Ok(Self::Max),
-            "stats" => Ok(Self::Stats),
-            "cosine" => Ok(Self::Cosine),
-            "distance" => Ok(Self::Distance),
-            "matmul" => Ok(Self::Matmul),
-            "conv1d" => Ok(Self::Conv1d),
-            "fft" => Ok(Self::Fft),
-            "eval" => Ok(Self::Eval),
-            "resident_alloc" => Ok(Self::ResidentAlloc),
-            "resident_read" => Ok(Self::ResidentRead),
-            "resident_free" => Ok(Self::ResidentFree),
-            "resident_list" => Ok(Self::ResidentList),
-            other => Err(GpuError::InvalidArgument(format!(
-                "unsupported gpu op `{}`",
-                sanitize_terminal_text(other)
-            ))),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Warm => "warm",
-            Self::Add => "add",
-            Self::Sub => "sub",
-            Self::Mul => "mul",
-            Self::Div => "div",
-            Self::Dot => "dot",
-            Self::Reduce => "reduce",
-            Self::Sum => "sum",
-            Self::Mean => "mean",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::Stats => "stats",
-            Self::Cosine => "cosine",
-            Self::Distance => "distance",
-            Self::Matmul => "matmul",
-            Self::Conv1d => "conv1d",
-            Self::Fft => "fft",
-            Self::Eval => "eval",
-            Self::ResidentAlloc => "resident_alloc",
-            Self::ResidentRead => "resident_read",
-            Self::ResidentFree => "resident_free",
-            Self::ResidentList => "resident_list",
-        }
-    }
-}
 
 /// Slot 3 bounded GPU/compute tool (`oms_sdk::Tool`) backed by [`SafeCpuComputeBackend`] and an
 /// optional [`ComputeBackendPort`] external confined worker, with session-fenced resident buffers.
@@ -335,14 +230,51 @@ impl GpuTool {
                 op.as_str()
             )));
         }
+        if has_key("complex_buffer") {
+            return Err(GpuError::InvalidArgument(format!(
+                "`{}` does not accept `complex_buffer` (use `buffer_id`)",
+                op.as_str()
+            )));
+        }
+        if !matches!(op, GpuOp::ResidentAlloc | GpuOp::ResidentAppend) && has_key("complex_values")
+        {
+            return Err(GpuError::InvalidArgument(format!(
+                "`{}` does not accept `complex_values`",
+                op.as_str()
+            )));
+        }
         match op {
             GpuOp::ResidentAlloc => {
-                let data =
-                    self.require_vector(obj, "a", "a_buffer", caller, limits, "resident_alloc")?;
+                if has_key("b") || has_key("b_buffer") {
+                    return Err(GpuError::InvalidArgument(
+                        "`resident_alloc` does not accept `b` or `b_buffer`".to_owned(),
+                    ));
+                }
                 let label = extract_optional_str(obj, "label")?;
-                let staged = self
-                    .resident_store
-                    .stage_alloc(caller, data, label, limits)?;
+                let staged = if let Some(raw_bins) =
+                    obj.get("complex_values").filter(|val| !val.is_null())
+                {
+                    if has_key("a") || has_key("a_buffer") {
+                        return Err(GpuError::InvalidArgument(
+                            "specify either `complex_values` or `a`/`a_buffer`, not both"
+                                .to_owned(),
+                        ));
+                    }
+                    let bins = extract_bounded_complex_vector(raw_bins, "complex_values", limits)?;
+                    self.resident_store
+                        .stage_alloc_complex(caller, bins, label, limits)?
+                } else {
+                    let data = self.require_vector(
+                        obj,
+                        "a",
+                        "a_buffer",
+                        caller,
+                        limits,
+                        "resident_alloc",
+                    )?;
+                    self.resident_store
+                        .stage_alloc(caller, data, label, limits)?
+                };
                 let info = staged.info();
                 let summary = json!({
                     "op": "resident_alloc",
@@ -351,6 +283,72 @@ impl GpuTool {
                 let output = build_validated_tool_output(&summary, summary.clone(), limits)?;
                 let _committed = staged.commit()?;
                 Ok(output)
+            }
+            GpuOp::ResidentAppend => {
+                if has_key("b")
+                    || has_key("b_buffer")
+                    || has_key("a_buffer")
+                    || has_key("label")
+                    || has_key("store_as")
+                {
+                    return Err(GpuError::InvalidArgument(
+                        "`resident_append` accepts `buffer_id` with either `a` or `complex_values`"
+                            .to_owned(),
+                    ));
+                }
+                let buffer_id = extract_optional_str(obj, "buffer_id")?.ok_or_else(|| {
+                    GpuError::InvalidArgument("`resident_append` requires `buffer_id`".to_owned())
+                })?;
+                let raw_a = obj.get("a").filter(|val| !val.is_null());
+                let raw_bins = obj.get("complex_values").filter(|val| !val.is_null());
+                match (raw_a, raw_bins) {
+                    (Some(_), Some(_)) => Err(GpuError::InvalidArgument(
+                        "specify either `a` or `complex_values` for `resident_append`, not both"
+                            .to_owned(),
+                    )),
+                    (None, None) => Err(GpuError::InvalidArgument(
+                        "`resident_append` requires `a` or `complex_values`".to_owned(),
+                    )),
+                    (Some(vals_json), None) => {
+                        let chunk = extract_bounded_f32_vector(vals_json, "a", limits)?;
+                        let appended = chunk.len();
+                        let (_info, output) = self.resident_store.append_f32_checked(
+                            caller,
+                            buffer_id,
+                            chunk,
+                            limits,
+                            |projected| {
+                                let summary = json!({
+                                    "op": "resident_append",
+                                    "buffer": projected,
+                                    "appended_elements": appended,
+                                });
+                                build_validated_tool_output(&summary, summary.clone(), limits)
+                            },
+                        )?;
+                        Ok(output)
+                    }
+                    (None, Some(bins_json)) => {
+                        let chunk =
+                            extract_bounded_complex_vector(bins_json, "complex_values", limits)?;
+                        let appended = chunk.len();
+                        let (_info, output) = self.resident_store.append_complex_checked(
+                            caller,
+                            buffer_id,
+                            chunk,
+                            limits,
+                            |projected| {
+                                let summary = json!({
+                                    "op": "resident_append",
+                                    "buffer": projected,
+                                    "appended_elements": appended,
+                                });
+                                build_validated_tool_output(&summary, summary.clone(), limits)
+                            },
+                        )?;
+                        Ok(output)
+                    }
+                }
             }
             GpuOp::ResidentRead => {
                 let buffer_id = extract_optional_str(obj, "buffer_id")?
@@ -400,82 +398,6 @@ impl GpuTool {
             )),
         }
     }
-}
-
-fn parse_reduce_op(raw: &str) -> Result<ReduceOp, GpuError> {
-    match raw {
-        "sum" => Ok(ReduceOp::Sum),
-        "mean" => Ok(ReduceOp::Mean),
-        "min" => Ok(ReduceOp::Min),
-        "max" => Ok(ReduceOp::Max),
-        "l2_norm" => Ok(ReduceOp::L2Norm),
-        other => Err(GpuError::InvalidArgument(format!(
-            "unsupported `reduce_op` value `{}`",
-            sanitize_terminal_text(other)
-        ))),
-    }
-}
-
-fn parse_conv_padding(raw: Option<&str>) -> Result<ConvPadding, GpuError> {
-    match raw {
-        None | Some("valid") => Ok(ConvPadding::Valid),
-        Some("same") => Ok(ConvPadding::Same),
-        Some("full") => Ok(ConvPadding::Full),
-        Some(other) => Err(GpuError::InvalidArgument(format!(
-            "unsupported conv1d `padding` value `{}` (expected `valid`, `same`, or `full`)",
-            sanitize_terminal_text(other)
-        ))),
-    }
-}
-
-fn parse_fft_direction(raw: Option<&str>) -> Result<FftDirection, GpuError> {
-    match raw {
-        None | Some("forward") => Ok(FftDirection::Forward),
-        Some("inverse") => Ok(FftDirection::Inverse),
-        Some(other) => Err(GpuError::InvalidArgument(format!(
-            "unsupported fft `direction` value `{}` (expected `forward` or `inverse`)",
-            sanitize_terminal_text(other)
-        ))),
-    }
-}
-
-fn gpu_input_schema_json() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["op"],
-        "properties": {
-            "op": {
-                "type": "string",
-                "enum": [
-                    "info", "status", "warm",
-                    "add", "sub", "mul", "div", "dot",
-                    "reduce", "sum", "mean", "min", "max", "stats",
-                    "cosine", "distance", "matmul", "conv1d", "fft", "eval",
-                    "resident_alloc", "resident_read", "resident_free", "resident_list"
-                ]
-            },
-            "a": { "type": "array", "items": { "type": "number" } },
-            "b": { "type": "array", "items": { "type": "number" } },
-            "a_buffer": { "type": "string" },
-            "b_buffer": { "type": "string" },
-            "buffer_id": { "type": "string" },
-            "label": { "type": "string" },
-            "store_as": { "type": "string" },
-            "offset": { "type": "integer", "minimum": 0 },
-            "limit": { "type": "integer", "minimum": 1 },
-            "rows": { "type": "integer", "minimum": 1 },
-            "inner": { "type": "integer", "minimum": 1 },
-            "cols": { "type": "integer", "minimum": 1 },
-            "stride": { "type": "integer", "minimum": 1 },
-            "padding": { "type": "string", "enum": ["valid", "same", "full"] },
-            "direction": { "type": "string", "enum": ["forward", "inverse"] },
-            "reduce_op": { "type": "string", "enum": ["sum", "mean", "min", "max", "l2_norm"] },
-            "expression": { "type": "string" },
-            "device": { "type": "string", "enum": ["auto", "cpu", "worker", "vulkan", "gpu"] },
-            "timeout_ms": { "type": "integer", "minimum": 100 }
-        }
-    })
 }
 
 #[async_trait]
@@ -542,7 +464,11 @@ impl Tool for GpuTool {
 
         if matches!(
             op,
-            GpuOp::ResidentAlloc | GpuOp::ResidentRead | GpuOp::ResidentFree | GpuOp::ResidentList
+            GpuOp::ResidentAlloc
+                | GpuOp::ResidentAppend
+                | GpuOp::ResidentRead
+                | GpuOp::ResidentFree
+                | GpuOp::ResidentList
         ) {
             return Ok(self.handle_resident_op(op, obj, caller, limits)?);
         }
@@ -646,12 +572,28 @@ impl Tool for GpuTool {
         if store_as.is_some() || will_exceed_inline_budget(expected_output_len, has_complex, limits)
         {
             let label = store_as.as_deref().or(Some(overflow_label.as_str()));
-            let _bytes = self.resident_store.check_alloc_capacity(
-                caller,
-                expected_output_len,
-                label,
-                limits,
-            )?;
+            if has_complex {
+                let complex_label = derive_complex_label(store_as.as_deref(), op.as_str());
+                let _bytes = self.resident_store.check_batch_alloc_capacity(
+                    caller,
+                    &[
+                        (ResidentBufferKind::F32, expected_output_len, label),
+                        (
+                            ResidentBufferKind::ComplexF32,
+                            expected_output_len,
+                            Some(complex_label.as_str()),
+                        ),
+                    ],
+                    limits,
+                )?;
+            } else {
+                let _bytes = self.resident_store.check_alloc_capacity(
+                    caller,
+                    expected_output_len,
+                    label,
+                    limits,
+                )?;
+            }
         }
 
         let started = Instant::now();
@@ -669,75 +611,6 @@ impl Tool for GpuTool {
             &self.resident_store,
             limits,
         )?)
-    }
-}
-
-fn expected_op_output_shape(
-    request: &ComputeOpRequest,
-    limits: &ComputeLimits,
-) -> Result<(usize, bool), GpuError> {
-    match request {
-        ComputeOpRequest::Binary { op, lhs, rhs } => {
-            if lhs.len() != rhs.len() {
-                return Err(GpuError::InvalidArgument(format!(
-                    "binary op requires equal vector lengths: a.len()={}, b.len()={}",
-                    lhs.len(),
-                    rhs.len()
-                )));
-            }
-            if *op == BinaryOp::Dot {
-                Ok((1, false))
-            } else {
-                Ok((lhs.len(), false))
-            }
-        }
-        ComputeOpRequest::Reduce { .. } => Ok((1, false)),
-        ComputeOpRequest::Stats { .. } => Ok((5, false)),
-        ComputeOpRequest::Similarity { rows, query, .. } => {
-            if rows.len().checked_rem(query.len()) != Some(0) {
-                return Err(GpuError::InvalidArgument(format!(
-                    "similarity requires `a.len()` ({}) to be a multiple of `b.len()` ({})",
-                    rows.len(),
-                    query.len()
-                )));
-            }
-            Ok((rows.len().checked_div(query.len()).unwrap_or(0), false))
-        }
-        ComputeOpRequest::Matmul {
-            lhs,
-            rhs,
-            rows,
-            inner,
-            cols,
-        } => {
-            let shape = limits.checked_matmul_shape(*rows, *inner, *cols, lhs.len(), rhs.len())?;
-            Ok((shape.output_len, false))
-        }
-        ComputeOpRequest::Conv1d {
-            signal,
-            kernel,
-            stride,
-            padding,
-        } => {
-            let klen = kernel.len();
-            let (pad_left, pad_right) = match padding {
-                ConvPadding::Valid => (0, 0),
-                ConvPadding::Same => {
-                    let total = klen.saturating_sub(1);
-                    let left = total.checked_div(2).unwrap_or(0);
-                    (left, total.saturating_sub(left))
-                }
-                ConvPadding::Full => {
-                    let edge = klen.saturating_sub(1);
-                    (edge, edge)
-                }
-            };
-            let shape =
-                limits.checked_conv1d_shape(signal.len(), klen, *stride, pad_left, pad_right)?;
-            Ok((shape.output_len, false))
-        }
-        ComputeOpRequest::Fft { real, .. } => Ok((real.len(), true)),
-        ComputeOpRequest::Eval { lhs, .. } => Ok((lhs.len(), false)),
     }
 }
 
@@ -769,6 +642,11 @@ impl GpuTool {
         if op != GpuOp::Fft && has_key("direction") {
             return Err(GpuError::InvalidArgument(format!(
                 "`{name}` does not accept `direction`"
+            )));
+        }
+        if op != GpuOp::Fft && (has_key("complex_buffer") || has_key("complex_values")) {
+            return Err(GpuError::InvalidArgument(format!(
+                "`{name}` does not accept `complex_buffer` or `complex_values`"
             )));
         }
         if op != GpuOp::Eval && has_key("expression") {
@@ -889,10 +767,91 @@ impl GpuTool {
                 })
             }
             GpuOp::Fft => {
-                let real = self.require_vector(obj, "a", "a_buffer", caller, limits, name)?;
-                let imag = self.resolve_vector(obj, "b", "b_buffer", caller, limits)?;
                 let direction = parse_fft_direction(extract_optional_str(obj, "direction")?)?;
-                let _ops = limits.checked_fft_len(real.len())?;
+                let complex_buf_id = extract_optional_str(obj, "complex_buffer")?;
+                let complex_inline = obj.get("complex_values").filter(|val| !val.is_null());
+                let has_real_or_imag =
+                    has_key("a") || has_key("a_buffer") || has_key("b") || has_key("b_buffer");
+
+                let (real, imag) = match (complex_buf_id, complex_inline) {
+                    (Some(_), Some(_)) => {
+                        return Err(GpuError::InvalidArgument(
+                            "specify only one of `complex_buffer`, `complex_values`, or `a`/`a_buffer`"
+                                .to_owned(),
+                        ));
+                    }
+                    (Some(buf_id), None) => {
+                        if has_real_or_imag {
+                            return Err(GpuError::InvalidArgument(
+                                "cannot combine `complex_buffer` with `a`, `b`, `a_buffer`, or `b_buffer`"
+                                    .to_owned(),
+                            ));
+                        }
+                        let (_info, bins) = self.resident_store.read_complex(caller, buf_id)?;
+                        let _ops = limits.checked_fft_len(bins.len())?;
+                        split_complex_bins(&bins)
+                    }
+                    (None, Some(raw_bins)) => {
+                        if has_real_or_imag {
+                            return Err(GpuError::InvalidArgument(
+                                "cannot combine `complex_values` with `a`, `b`, `a_buffer`, or `b_buffer`"
+                                    .to_owned(),
+                            ));
+                        }
+                        let bins =
+                            extract_bounded_complex_vector(raw_bins, "complex_values", limits)?;
+                        let _ops = limits.checked_fft_len(bins.len())?;
+                        split_complex_bins(&bins)
+                    }
+                    (None, None) => {
+                        let inline_a = obj.get("a").filter(|val| !val.is_null());
+                        let a_buf_id = extract_optional_str(obj, "a_buffer")?;
+                        match (inline_a, a_buf_id) {
+                            (Some(_), Some(_)) => {
+                                return Err(GpuError::InvalidArgument(
+                                    "specify either `a` or `a_buffer`, not both".to_owned(),
+                                ));
+                            }
+                            (None, Some(buf_id)) => {
+                                let (_info, typed) =
+                                    self.resident_store.read_typed(caller, buf_id)?;
+                                match typed {
+                                    ResidentTypedBuffer::ComplexF32(bins) => {
+                                        if has_key("b") || has_key("b_buffer") {
+                                            return Err(GpuError::InvalidArgument(
+                                                "cannot combine complex `a_buffer` with `b` or `b_buffer`"
+                                                    .to_owned(),
+                                            ));
+                                        }
+                                        let _ops = limits.checked_fft_len(bins.len())?;
+                                        split_complex_bins(&bins)
+                                    }
+                                    ResidentTypedBuffer::F32(real_vec) => {
+                                        let _bytes =
+                                            limits.checked_element_bytes(real_vec.len())?;
+                                        let imag_vec = self
+                                            .resolve_vector(obj, "b", "b_buffer", caller, limits)?;
+                                        let _ops = limits.checked_fft_len(real_vec.len())?;
+                                        (real_vec, imag_vec)
+                                    }
+                                }
+                            }
+                            (Some(raw_a), None) => {
+                                let real_vec = extract_bounded_f32_vector(raw_a, "a", limits)?;
+                                let imag_vec =
+                                    self.resolve_vector(obj, "b", "b_buffer", caller, limits)?;
+                                let _ops = limits.checked_fft_len(real_vec.len())?;
+                                (real_vec, imag_vec)
+                            }
+                            (None, None) => {
+                                return Err(GpuError::InvalidArgument(
+                                    "`fft` requires `a`, `a_buffer`, `complex_values`, or `complex_buffer`"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                };
                 Ok(ComputeOpRequest::Fft {
                     real,
                     imag,
@@ -916,6 +875,7 @@ impl GpuTool {
             GpuOp::Info
             | GpuOp::Warm
             | GpuOp::ResidentAlloc
+            | GpuOp::ResidentAppend
             | GpuOp::ResidentRead
             | GpuOp::ResidentFree
             | GpuOp::ResidentList => Err(GpuError::InvalidArgument(format!(

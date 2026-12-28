@@ -16,13 +16,14 @@ use oms_sdk::{
     ToolExecutionContext,
 };
 use oms_tool_gpu::{
-    BinaryOp, CompiledExpression, ComputeBackendKind, ComputeBackendPort, ComputeLimits,
-    ComputeOpOutput, ComputeOpRequest, ConfinedComputeWorker, DevicePreference,
+    BinaryOp, CompiledExpression, ComplexF32, ComputeBackendKind, ComputeBackendPort,
+    ComputeLimits, ComputeOpOutput, ComputeOpRequest, ConfinedComputeWorker, DevicePreference,
     DuplexWorkerTransport, FftDirection, GPU_COMPUTE_HANDLE, GPU_KERNEL_HANDLE, GPU_KERNEL_TOOL_ID,
     GPU_TOOL_ID, GPU_WORKER_HANDLE, GpuDeviceInfo, GpuError, GpuKernelTool, GpuTool, GpuToolConfig,
-    KernelOpOutput, KernelOpRequest, KernelStageSpec, MIN_TIMEOUT_MS, MODULE_ID, PUBLISHER_ID,
-    ReduceOp, ResidentBufferStore, SafeCpuComputeBackend, module_manifest_toml,
-    narrow_f64_to_finite_f32, validate_kernel_pipeline,
+    KernelOpOutput, KernelOpRequest, KernelStageSpec, MAX_BUFFER_LABEL_CHARS, MIN_TIMEOUT_MS,
+    MODULE_ID, PUBLISHER_ID, ReduceOp, ResidentBufferKind, ResidentBufferStore,
+    SafeCpuComputeBackend, module_manifest_toml, narrow_f64_to_finite_f32,
+    validate_kernel_pipeline,
 };
 use serde_json::{Value, json};
 
@@ -199,6 +200,7 @@ async fn gpu_tool_fails_closed_on_empty_or_wrong_grants_for_every_operation() {
         json!({"op": "fft", "a": [1.0, 0.0]}),
         json!({"op": "eval", "expression": "x * 2", "a": [1.0]}),
         json!({"op": "resident_alloc", "a": [1.0]}),
+        json!({"op": "resident_append", "buffer_id": "res_buf_1", "a": [1.0]}),
         json!({"op": "resident_read", "buffer_id": "res_buf_1"}),
         json!({"op": "resident_free", "buffer_id": "res_buf_1"}),
         json!({"op": "resident_list"}),
@@ -1873,4 +1875,364 @@ async fn authoritative_session_revocation_and_epoch_rotation_purge_resident_buff
             .unwrap_err(),
         SdkError::CapabilityDenied(_)
     ));
+}
+
+#[tokio::test]
+async fn typed_complex_resident_buffers_enforce_kind_fencing_quotas_and_atomic_rollback() {
+    let store = Arc::new(ResidentBufferStore::new());
+    let cpu = Arc::new(SafeCpuComputeBackend::new());
+    let limits = ComputeLimits {
+        max_resident_bytes_per_session: 4_096,
+        max_resident_buffers_per_session: 8,
+        max_total_resident_bytes: 8_192,
+        ..ComputeLimits::default()
+    };
+    let config = GpuToolConfig::new().with_limits(limits.clone());
+    let gpu = GpuTool::with_backends(config.clone(), Arc::clone(&cpu), None, Arc::clone(&store));
+    let kernel = GpuKernelTool::with_backends(config, cpu, None, Arc::clone(&store));
+
+    let session_a = SessionId::new(601);
+    let session_b = SessionId::new(602);
+    let gpu_grants = spawn_grant(&[GPU_COMPUTE_HANDLE]);
+    let kernel_grants = spawn_grant(&[GPU_KERNEL_HANDLE]);
+
+    // 1) Direct `alloc_complex` enforces 8-byte/bin accounting and rejects non-finite bins.
+    let bad_re = store.alloc_complex(
+        session_a,
+        vec![ComplexF32 {
+            re: f32::NAN,
+            im: 0.0,
+        }],
+        Some("bad_re"),
+        &limits,
+    );
+    assert!(matches!(bad_re, Err(GpuError::NonFiniteValue(_))));
+    let bad_im = store.alloc_complex(
+        session_a,
+        vec![ComplexF32 {
+            re: 1.0,
+            im: f32::INFINITY,
+        }],
+        Some("bad_im"),
+        &limits,
+    );
+    assert!(matches!(bad_im, Err(GpuError::NonFiniteValue(_))));
+
+    let complex_info = store
+        .alloc_complex(
+            session_a,
+            vec![
+                ComplexF32 { re: 4.0, im: 0.0 },
+                ComplexF32 { re: 0.0, im: -2.0 },
+                ComplexF32 { re: 0.0, im: 0.0 },
+                ComplexF32 { re: 0.0, im: 2.0 },
+            ],
+            Some("tone_4"),
+            &limits,
+        )
+        .unwrap();
+    assert_eq!(complex_info.kind, ResidentBufferKind::ComplexF32);
+    assert_eq!(complex_info.elements, 4);
+    assert_eq!(complex_info.byte_size, 32);
+    assert_eq!(store.global_stats(), (32, 1));
+
+    // 2) Cross-session ownership fencing applies identically to `complex_f32` buffers.
+    assert!(matches!(
+        store.read_complex(session_b, &complex_info.buffer_id),
+        Err(GpuError::ForeignOwnerConflict { .. })
+    ));
+    assert!(matches!(
+        store.read_complex_slice(session_b, &complex_info.buffer_id, 0, 2),
+        Err(GpuError::ForeignOwnerConflict { .. })
+    ));
+    let foreign_fft = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_b,
+                json!({
+                    "op": "fft",
+                    "direction": "inverse",
+                    "complex_buffer": complex_info.buffer_id
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(foreign_fft, SdkError::CapabilityDenied(_)));
+
+    // 3) Strict kind separation: `complex_f32` handles cannot be read as `f32` or passed to
+    // real-only ops (`sum`, `stats`, `gpu_kernel`, `fft.b_buffer`), and `f32` handles cannot be
+    // passed as `complex_buffer`.
+    assert!(matches!(
+        store.read(session_a, &complex_info.buffer_id),
+        Err(GpuError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store.read_slice(session_a, &complex_info.buffer_id, 0, 2),
+        Err(GpuError::InvalidArgument(_))
+    ));
+    let real_info = store
+        .alloc(session_a, vec![1.0, 2.0, 3.0, 4.0], Some("real_4"), &limits)
+        .unwrap();
+    assert_eq!(real_info.kind, ResidentBufferKind::F32);
+    assert!(matches!(
+        store.read_complex(session_a, &real_info.buffer_id),
+        Err(GpuError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store.read_complex_slice(session_a, &real_info.buffer_id, 0, 2),
+        Err(GpuError::InvalidArgument(_))
+    ));
+
+    for bad_args in [
+        json!({"op": "sum", "a_buffer": complex_info.buffer_id}),
+        json!({"op": "stats", "a_buffer": complex_info.buffer_id}),
+        json!({
+            "op": "fft",
+            "direction": "inverse",
+            "a_buffer": real_info.buffer_id,
+            "b_buffer": complex_info.buffer_id
+        }),
+        json!({
+            "op": "fft",
+            "direction": "inverse",
+            "a_buffer": complex_info.buffer_id,
+            "b": [0.0, 0.0, 0.0, 0.0]
+        }),
+        json!({
+            "op": "fft",
+            "direction": "inverse",
+            "complex_buffer": real_info.buffer_id
+        }),
+        json!({
+            "op": "fft",
+            "direction": "inverse",
+            "complex_buffer": complex_info.buffer_id,
+            "a": [1.0, 2.0, 3.0, 4.0]
+        }),
+        json!({
+            "op": "sum",
+            "a": [1.0, 2.0],
+            "complex_buffer": complex_info.buffer_id
+        }),
+        json!({
+            "op": "resident_alloc",
+            "a": [1.0],
+            "complex_values": [{"re": 1.0, "im": 0.0}]
+        }),
+        json!({
+            "op": "resident_append",
+            "buffer_id": complex_info.buffer_id,
+            "a": [1.0]
+        }),
+        json!({
+            "op": "resident_append",
+            "buffer_id": real_info.buffer_id,
+            "complex_values": [{"re": 1.0, "im": 0.0}]
+        }),
+    ] {
+        let err = gpu
+            .execute(
+                make_invocation(GPU_TOOL_ID, session_a, bad_args, gpu_grants.clone()),
+                make_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SdkError::InvalidArgument(_)));
+    }
+    let bad_kernel = kernel
+        .execute(
+            make_invocation(
+                GPU_KERNEL_TOOL_ID,
+                session_a,
+                json!({"expression": "x + 1", "a_buffer": complex_info.buffer_id}),
+                kernel_grants,
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_kernel, SdkError::InvalidArgument(_)));
+
+    // 4) `resident_alloc` with `complex_values` and `fft` with inline `complex_values` work
+    // cleanly and enforce finiteness and exact roundtrip math.
+    let alloc_complex_rpc = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_a,
+                json!({
+                    "op": "resident_alloc",
+                    "complex_values": [
+                        {"re": 4.0, "im": 0.0},
+                        {"re": 0.0, "im": -2.0},
+                        {"re": 0.0, "im": 0.0},
+                        {"re": 0.0, "im": 2.0}
+                    ],
+                    "label": "alloc_cplx"
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alloc_complex_rpc.details_json["buffer"]["kind"],
+        "complex_f32"
+    );
+    assert_eq!(alloc_complex_rpc.details_json["buffer"]["byte_size"], 32);
+    let alloc_cplx_id = alloc_complex_rpc.details_json["buffer"]["buffer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Cross-session `resident_append` fails closed with `CapabilityDenied` (`ForeignOwnerConflict`).
+    let foreign_append = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_b,
+                json!({
+                    "op": "resident_append",
+                    "buffer_id": alloc_cplx_id,
+                    "complex_values": [{"re": 1.0, "im": 2.0}]
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(foreign_append, SdkError::CapabilityDenied(_)));
+
+    // Same-session `resident_append` extends the `complex_f32` buffer and updates exact byte accounting.
+    let appended_cplx = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_a,
+                json!({
+                    "op": "resident_append",
+                    "buffer_id": alloc_cplx_id,
+                    "complex_values": [{"re": 5.0, "im": -3.0}]
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(appended_cplx.details_json["buffer"]["elements"], 5);
+    assert_eq!(appended_cplx.details_json["buffer"]["byte_size"], 40);
+    assert_eq!(appended_cplx.details_json["appended_elements"], 1);
+
+    // Over-quota `resident_append` fails closed and leaves existing length untouched.
+    let huge_chunk = vec![ComplexF32 { re: 1.0, im: 0.0 }; 1_024];
+    let over_quota_append = store.append_complex(session_a, &alloc_cplx_id, huge_chunk, &limits);
+    assert!(matches!(over_quota_append, Err(GpuError::LimitExceeded(_))));
+    let (info_after_err, bins_after_err) = store.read_complex(session_a, &alloc_cplx_id).unwrap();
+    assert_eq!(info_after_err.elements, 5);
+    assert_eq!(bins_after_err.len(), 5);
+
+    let inline_inv = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_a,
+                json!({
+                    "op": "fft",
+                    "direction": "inverse",
+                    "complex_values": [
+                        {"re": 4.0, "im": 0.0},
+                        {"re": 0.0, "im": -2.0},
+                        {"re": 0.0, "im": 0.0},
+                        {"re": 0.0, "im": 2.0}
+                    ]
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    let inv_bins = inline_inv.details_json["complex_values"]
+        .as_array()
+        .unwrap();
+    // 1 + sin(2*pi*n/4) = [1, 2, 1, 0]
+    let expected_time = [1.0_f32, 2.0, 1.0, 0.0];
+    for (bin, &exp_re) in inv_bins.iter().zip(expected_time.iter()) {
+        assert!((bin["re"].as_f64().unwrap() - f64::from(exp_re)).abs() < 1e-4);
+        assert!(bin["im"].as_f64().unwrap().abs() < 1e-4);
+    }
+
+    // 5) Small FFT with a max-length (128-char) `store_as` label commits BOTH `stored_buffer`
+    // (`f32`) and `complex_buffer` (`complex_f32`) with bounded label length (`<= 128` chars).
+    let max_label = "k".repeat(MAX_BUFFER_LABEL_CHARS);
+    let stored_fft = gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_a,
+                json!({
+                    "op": "fft",
+                    "a": [1.0, 2.0, 1.0, 0.0],
+                    "direction": "forward",
+                    "store_as": max_label
+                }),
+                gpu_grants.clone(),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored_fft.details_json["stored_buffer"]["kind"], "f32");
+    assert_eq!(
+        stored_fft.details_json["complex_buffer"]["kind"],
+        "complex_f32"
+    );
+    let derived_label = stored_fft.details_json["complex_buffer"]["label"]
+        .as_str()
+        .unwrap();
+    assert!(derived_label.ends_with(":complex"));
+    assert!(derived_label.chars().count() <= MAX_BUFFER_LABEL_CHARS);
+
+    // 6) When `max_resident_buffers_per_session = 1`, FFT with `store_as` cannot fit both the
+    // magnitudes and complex handles and MUST fail closed with 0 committed buffers.
+    let one_slot_store = Arc::new(ResidentBufferStore::new());
+    let one_slot_limits = ComputeLimits {
+        max_resident_buffers_per_session: 1,
+        ..ComputeLimits::default()
+    };
+    let one_slot_gpu = GpuTool::with_backends(
+        GpuToolConfig::new().with_limits(one_slot_limits),
+        Arc::new(SafeCpuComputeBackend::new()),
+        None,
+        Arc::clone(&one_slot_store),
+    );
+    let slot_err = one_slot_gpu
+        .execute(
+            make_invocation(
+                GPU_TOOL_ID,
+                session_b,
+                json!({
+                    "op": "fft",
+                    "a": [1.0, 2.0, 3.0, 4.0],
+                    "store_as": "cannot_fit_pair"
+                }),
+                gpu_grants,
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(slot_err, SdkError::InvalidArgument(_)));
+    assert_eq!(one_slot_store.global_stats(), (0, 0));
+
+    // Releasing session_a zeroizes and reclaims ALL `f32` and `complex_f32` buffers.
+    assert!(store.release_session(session_a) >= 4);
+    assert_eq!(store.global_stats(), (0, 0));
 }
